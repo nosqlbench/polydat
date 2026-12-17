@@ -1291,8 +1291,12 @@ impl TileLowering {
             ctx.constants.push((r, text.clone()));
             return;
         }
-        if let Some(ty) = scope_wire_type(asm, &r) {
-            let idx = self.push_input(r.clone());
+        // A member of a record of a scope around this one, read by its
+        // wire (`b__hi`), is this scope's input of its dotted name
+        // (`b.hi`, [`scope_wire`]): the body declares the wire, and the
+        // render reads the scope's input.
+        if let Some((scoped, ty)) = scope_wire(asm, &r) {
+            let idx = self.push_input(scoped);
             ctx.cascade.push((r, idx, ty.to_keyword().to_string()));
         }
     }
@@ -1671,13 +1675,34 @@ impl TileLowering {
 
 /// The type of the wire `name` in the program `asm` assembles: a node's
 /// output type, an extern's declared type, and `u64` for a coordinate
-/// input. `None` when the program has no such wire.
+/// input, the wire found by the name the scope has it by
+/// ([`scope_wire`]). `None` when the program has no such wire.
 fn scope_wire_type(asm: &PolydatAssembler, name: &str) -> Option<PortType> {
-    asm.node_output_type(name).or_else(|| {
-        asm.input_names()
-            .contains(&name)
-            .then(|| asm.input_type(name).unwrap_or(PortType::U64))
-    })
+    scope_wire(asm, name).map(|(_, ty)| ty)
+}
+
+/// The wire of this scope `name` reads, by the name the scope has it
+/// by, with its type: a node's output or an input of that name, or, for
+/// a member's wire (`b__hi`) of a record of a scope around this one,
+/// this scope's input of the member's dotted name (`b.hi`), as a `for`
+/// body and a module built under a parent hold one (type_system.md
+/// §8.5).
+fn scope_wire(asm: &PolydatAssembler, name: &str) -> Option<(String, PortType)> {
+    let own = |name: &str| {
+        asm.node_output_type(name).or_else(|| {
+            asm.input_names()
+                .contains(&name)
+                .then(|| asm.input_type(name).unwrap_or(PortType::U64))
+        })
+    };
+    if let Some(ty) = own(name) {
+        return Some((name.to_string(), ty));
+    }
+    if !name.contains("__") || name.starts_with('_') {
+        return None;
+    }
+    let dotted = name.replace("__", ".");
+    own(&dotted).map(|ty| (dotted, ty))
 }
 
 /// Counts over a skeleton for `explain tiles`.

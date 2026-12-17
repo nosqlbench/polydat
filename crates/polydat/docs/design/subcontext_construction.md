@@ -197,6 +197,34 @@ instantiates a module so built.
   where each scope between reads it. A projection of no cursor in the
   parent's scope, and one the cursor lacks, are refused naming the scope
   the cursor was found in.
+- A record of the parent is read as the parent reads it
+  ([type_system.md](type_system.md) §8.5). The parent reports each member
+  by its dotted name (`b.lo`, `deep.inner.a`), and the module knows the
+  record by those members, in the order the parent reports them. A member
+  the body reads, in a binding, a tile's hole or a tile projection's body,
+  a `where` predicate's placeholder (`{b.lo}`, or the wire `{b__lo}`), a
+  comprehension's source or bound (`for x in p.xs`, `p.xs[1..]`,
+  `0..b.hi`, `0..{b.hi}`) or a nested `for` statement, reaches the module
+  through an extern of its dotted name, typed as the parent has it, which
+  the binder fills as it fills a plain name: by value from a `const`
+  record, through the cell of a computed member. A record read whole
+  where the language reads one (a module's record parameter, `step(b,
+  x)`; a `fold`'s start; a copy, `c := b`) is read as each of its
+  members. Only the members the body reads reach it; a module that
+  declares the record's name keeps its own. A `shared` record's member
+  is read by the output the parent reports it by (`home.lo`), not the
+  slot behind it (`home__lo`). A `stability_profile` result is a record
+  like any other, and a product stream's kept lists (`phases.mean`) are
+  read by name, while a fold over the stream itself is refused
+  ([carried_folds.md](carried_folds.md) §5.4), naming a kept list to fold
+  instead. A member the record lacks is refused naming the members it
+  has (`` `b` has members `lo`, `hi`, and no member `nosuch` ``), in a
+  binding and in a placeholder alike; a base that is a record or a cursor
+  in no scope around the body is refused as a projection of no cursor;
+  and a `for` body of the module that reads the record whole is refused
+  as a `for` body of the parent is. A grandchild reads a record of its
+  grandparent through the middle scope, which has the members its own
+  body reads.
 
 `SubcontextBuilder::infer_coordinates(true)` (the options'
 `infer_coordinates`, §2.3) makes a name the body reads that neither the

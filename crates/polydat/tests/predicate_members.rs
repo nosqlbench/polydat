@@ -6,18 +6,18 @@
 //! the bare path does in a binding and the placeholder does in a source:
 //! as a comparison's operand, inside a call, inside arithmetic, in a
 //! membership test, under `&&`, and through a nested member
-//! (`{deep.inner.a}`); over a record of the program, a module's record
-//! parameter and a `for` body's outer record; in a `fold`, a producer, a
+//! (`{deep.inner.a}`); over a record of the program, a record of the
+//! parent a scope module is built under, a module's record parameter and
+//! a `for` body's outer record; in a `fold`, a producer, a
 //! `for` statement and a derivation with chained `where`s; on every
 //! engine and in every provenance mode. Each is compared with the values
 //! computed here and, where the scope has the member's wire by name,
 //! with the same predicate written with the wire (`{rec__n}`). A tile's
 //! `@for` predicate sees only its elements, and refuses a member's
-//! placeholder as it refuses the wire's; a scope module reads no record
-//! of its parent, and refuses the member's placeholder as it refuses the
-//! bare member in a binding; a base that is no record and a member the
-//! record lacks are refused at build, naming what the base is and the
-//! record's members.
+//! placeholder as it refuses the wire's; a scope module refuses a
+//! member its parent's record lacks in a predicate as it refuses it in a
+//! binding; a base that is no record and a member the record lacks are
+//! refused at build, naming what the base is and the record's members.
 
 use polydat::ast::Value;
 use polydat::dsl::compile::CompileOptions;
@@ -162,9 +162,8 @@ fn statements(form: Form, i: usize, predicate: &str) -> String {
 enum Kind {
     /// A record of the program.
     Top,
-    /// A record of the parent a scope module is built under, which no
-    /// scope module reads: its member is refused there as the bare
-    /// member is in a binding.
+    /// A record of the parent a scope module is built under, which the
+    /// module reads as the parent does.
     Parent,
     /// A module's record parameter.
     Param,
@@ -173,7 +172,7 @@ enum Kind {
 }
 
 /// The kinds whose members a predicate reads.
-const KINDS: [Kind; 3] = [Kind::Top, Kind::Param, Kind::Body];
+const KINDS: [Kind; 4] = [Kind::Top, Kind::Parent, Kind::Param, Kind::Body];
 
 impl Kind {
     /// The spellings of a member a predicate of the kind reads: the
@@ -248,11 +247,11 @@ fn program(kind: Kind, form: Form, cases: &[Case]) -> (Option<String>, String, V
     let head = "input cycle: u64\nextern vals: vec_u64 = [1, 2, 3, 4, 5]\n";
     match kind {
         Kind::Top => (None, format!("{head}{MODULES}{MOVING}{body}"), cases),
+        // The module has a coordinate of its own, which the parent's
+        // cycle positions.
         Kind::Parent => (
-            Some(format!(
-                "{head}{MODULES}b := mk(1, 3)\ndeep := nest(mk_inner(2))\n"
-            )),
-            body,
+            Some(format!("{head}{MODULES}{MOVING}")),
+            format!("input cycle: u64\n{body}"),
             cases,
         ),
         Kind::Param => {
@@ -339,9 +338,14 @@ fn expected(form: Form, position: &Position, members: Members) -> Value {
 
 /// What `output` answers in `k` at `cycle`: a fold's value, or the
 /// activations of the `for` statement's traversal `index`, written and
-/// joined. A `for` body's outputs are read in its one activation.
+/// joined. A `for` body's outputs are read in its one activation. A
+/// scope module's parent computes the members at `cycle` first, which
+/// reach the module through the cells the parent writes as it computes
+/// them.
+#[allow(clippy::too_many_arguments)]
 fn read(
     k: &mut dyn Kernel,
+    parent: Option<&mut Box<dyn Kernel>>,
     kind: Kind,
     form: Form,
     index: usize,
@@ -349,6 +353,12 @@ fn read(
     cycle: u64,
     engine: Engine,
 ) -> Value {
+    if let Some(parent) = parent {
+        parent.put_coordinates(&[cycle]);
+        for member in ["b.lo", "b.hi", "deep.inner.a"] {
+            parent.pull(member);
+        }
+    }
     k.put_coordinates(&[cycle]);
     if kind == Kind::Body {
         let stream = k
@@ -432,13 +442,21 @@ fn a_members_placeholder_in_a_predicate_reads_the_members_wire() {
                         }
                     }
                 }
-                for ((mut k, _parent), named) in runs {
+                for ((mut k, mut parent), named) in runs {
                     for cycle in 0..6u64 {
                         for (index, case) in named.iter().enumerate() {
                             let position = &POSITIONS[case.position];
                             let want = expected(form, position, moving(cycle));
-                            let got =
-                                read(k.as_mut(), kind, form, index, &case.output, cycle, engine);
+                            let got = read(
+                                k.as_mut(),
+                                parent.as_mut(),
+                                kind,
+                                form,
+                                index,
+                                &case.output,
+                                cycle,
+                                engine,
+                            );
                             if got != want {
                                 note(
                                     cell(kind, form, case),
@@ -599,43 +617,37 @@ fn a_members_placeholder_the_scope_has_no_wire_for_is_refused_at_build() {
     }
 }
 
-/// A scope module reads no record of its parent: a member's placeholder
-/// in a predicate of the module is refused, in every form, with the
-/// reason the bare member is refused for in a binding of the module.
+/// A scope module refuses a member its parent's record lacks in a
+/// predicate of the module, in every form, with the reason it refuses the
+/// member for in a binding of the module: the members the record has.
 #[test]
-fn a_parents_record_is_refused_in_a_scope_module_as_the_bare_member_is() {
-    let parent = format!(
-        "input cycle: u64\nextern vals: vec_u64 = [1, 2, 3, 4, 5]\n{MODULES}b := mk(1, 3)\n"
-    );
-    let reason = "`b` is neither a record nor a cursor in this scope, so it has no `lo`, and no \
-                  scope around it declares a cursor `b`";
-    let case = Case {
-        position: 0,
-        dotted: true,
-        output: String::new(),
-    };
+fn a_member_the_parents_record_lacks_is_refused_in_a_scope_module_as_in_a_binding() {
+    let parent =
+        format!("input cycle: u64\nextern vals: vec_u64 = [1, 2, 3, 4, 5]\n{MODULES}{MOVING}");
+    let reason = "`b` has members `lo`, `hi`, and no member `nosuch`";
+    let predicate = "{x} > {b.nosuch}";
     for engine in every_mode() {
         let refusal = |src: &str| match kernel(Some(&parent), src, engine) {
             Err(e) => Some(e),
             Ok(Some(_)) => panic!("{engine}: built\n{src}"),
             Ok(None) => None,
         };
-        let Some(binding) = refusal("y := b.lo\n") else {
+        let Some(binding) = refusal("y := b.nosuch\n") else {
             continue;
         };
         assert_eq!(
             binding,
-            format!("compile error: `b.lo` at line 1, col 6: {reason}"),
+            format!("compile error: `b.nosuch` at line 1, col 6: {reason}"),
             "{engine}"
         );
         for form in FORMS {
-            let (_, src, _) = program(Kind::Parent, form, std::slice::from_ref(&case));
+            let src = format!("input cycle: u64\n{}", statements(form, 0, predicate));
             let Some(got) = refusal(&src) else {
                 continue;
             };
             assert!(
                 got.starts_with("compile error: ")
-                    && got.ends_with(&format!("predicate placeholder `{{b.lo}}`: {reason}")),
+                    && got.ends_with(&format!("predicate placeholder `{{b.nosuch}}`: {reason}")),
                 "{engine} {form:?}: {got}\n{src}"
             );
         }

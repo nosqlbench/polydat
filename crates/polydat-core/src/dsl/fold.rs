@@ -602,9 +602,10 @@ impl Compiler {
                 "its source reads `{0}`, a stream of the scope around this one; a fold over a \
                  stream carries across its appends only in the scope that declares it, and here \
                  it would fold the elements `{0}` keeps, not its history; fold it \
-                 there and read the result, or name the kept list (`kept := {0}`) and fold \
+                 there and read the result, or name the kept list (`kept := {1}`) and fold \
                  that (carried_folds.md §5.4)",
-                read.name.replace("__", ".")
+                read.name.replace("__", "."),
+                enclosing.kept_list(&read.name),
             )));
         }
         // A name the comprehension reads, by the name the scope has its

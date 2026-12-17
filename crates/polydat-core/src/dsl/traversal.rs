@@ -1102,6 +1102,71 @@ fn body_source_projections(body: &[Statement], out: &mut Vec<ProjectionRef>) {
     }
 }
 
+/// The wires of the projections `body` reads at any depth beyond its
+/// own expressions ([`outer_projection_wires`]): those the
+/// comprehensions of `body` read in their sources
+/// ([`body_source_projections`]), whole (`k in p.xs`) and inside a
+/// source's expression (`p.xs[1..]`), and those the holes and branch
+/// conditions of a tile's `@for` bodies read. A module built under a
+/// parent reads them of the parent, as a `for` body's or a tile
+/// projection body's cascade reads them of the module.
+pub(super) fn nested_projection_wires(body: &[Statement]) -> Vec<String> {
+    fn of_pieces(pieces: &[super::ast::TilePiece], within: bool, out: &mut Vec<ProjectionRef>) {
+        use super::ast::TilePiece;
+        for piece in pieces {
+            match piece {
+                TilePiece::Static(_) => {}
+                TilePiece::Hole(h) => {
+                    if within {
+                        collect_projection_refs(&h.expr, out);
+                    }
+                }
+                TilePiece::Projection { body, .. } => of_pieces(body, true, out),
+                TilePiece::Branch {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    if within {
+                        collect_projection_refs(cond, out);
+                    }
+                    of_pieces(then, within, out);
+                    if let Some(o) = otherwise {
+                        of_pieces(o, within, out);
+                    }
+                }
+            }
+        }
+    }
+    fn of_statements(body: &[Statement], out: &mut Vec<ProjectionRef>) {
+        for stmt in body {
+            match stmt {
+                Statement::Tile(t) => of_pieces(&t.pieces, false, out),
+                Statement::For(f) => of_statements(&f.body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut read = Vec::new();
+    body_source_projections(body, &mut read);
+    of_statements(body, &mut read);
+    read.iter().map(ProjectionRef::wire).collect()
+}
+
+/// The names `body` reads bare, as whole values, in its bindings, its
+/// tiles' holes and branch conditions and its nested traversals' bodies
+/// ([`super::compile::Compiler::bare_names`]): a record among them is
+/// read whole (`c := b`, `step(b, x)`), where the base of a member read
+/// (`b` of `b.lo`) reads one member.
+pub(super) fn bare_reads(body: &[Statement]) -> BTreeSet<String> {
+    let mut read = BTreeSet::new();
+    visit_body_exprs(body, &mut |e| {
+        super::compile::Compiler::bare_names(e, &mut read)
+    });
+    read
+}
+
 /// Names a body declares itself, so they are not cascaded from the
 /// parent: binding targets, element names, declared inputs and externs,
 /// module names, and cursors with their projection sources.

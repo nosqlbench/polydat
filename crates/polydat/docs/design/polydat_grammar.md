@@ -548,6 +548,20 @@ binding that reads it and where, and the nearest known name:
 compile error: `sede` read by `y` at line 1, col 1 is declared neither by this module nor by the scope this module is built under; did you mean `seed`?; a module built under a scope reads only the names that scope or the module declares, so declare it in the module (`input`, `extern`, or a binding) if the module is to supply it
 ```
 
+A record of the parent is read in the module as the parent reads it
+(§[8.1](#sec-records), [type_system.md](type_system.md) §8.5): `b.lo`,
+`deep.inner.a`, `p.xs[1]`, `for x in p.xs`, `{b.lo}` in a `where`
+predicate, `0..b.hi`, `${b.lo}` in a tile, and the whole record where one
+is read (`step(b, x)`, a `fold`'s start, `c := b`). The parent reports
+each member by its dotted name (`b.lo`, the wire `b__lo`), and the module
+reads each member it reads through an extern of that name, typed as the
+parent has it. A member the record lacks is refused naming the members it
+has:
+
+```text
+compile error: `b.nosuch` at line 1, col 6: `b` has members `lo`, `hi`, and no member `nosuch`
+```
+
 A module that is to supply a name itself declares it, with an `input`,
 an `extern`, or a binding, and reads it as its own. A host whose module
 is to take such names as a program does builds it with
@@ -1428,6 +1442,11 @@ q := if(cycle > 0, p, stability(xs, 0.2, 2))
   (§[3.1](#sec-destructuring)); a target list longer than the record is
   refused.
 - `if(c, a, b)` over two records of one type selects member by member.
+- A record of the scope around reaches a `for` body and a tile's
+  projection body by the members the body reads, and a scope module
+  built under a parent reads a record of the parent in every form the
+  parent reads it in, the whole record among them (§[4](#sec-inputs),
+  [subcontext_construction.md](subcontext_construction.md) §2.5).
 
 A record is no single value, so it is refused, naming it and its
 members, where one is wanted: as an operand, a condition, under `!`, in

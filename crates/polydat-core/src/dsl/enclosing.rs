@@ -20,6 +20,13 @@
 //!   scope's projection wire, cascaded into the body as an extern of the
 //!   wire's name (`q__ordinal`), the same externs `child_file` writes for
 //!   a `for` body ([`EnclosingScope::cascade`]);
+//! - a member of a record of the parent (`b.lo`, `deep.inner.a`), which
+//!   the parent reports by its dotted name, is read in the body as a
+//!   `for` body reads one of its scope's: through an extern of the dotted
+//!   name, and a whole record (`c := b`) through one per member
+//!   ([`EnclosingScope::cascade`]); the body knows the record by its
+//!   members ([`EnclosingScope::record`]), so a member it lacks is
+//!   refused naming the members it has;
 //! - a projection of no cursor, or one the cursor lacks, is refused
 //!   naming the scope the cursor was found in
 //!   ([`EnclosingScope::find_cursor`]).
@@ -27,6 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::records::{RecordType, RecordValue, Shape};
 use crate::ast::PortType;
 use crate::dsl::ast::{PolydatFile, Statement};
 use crate::iteration::source::SourceSchema;
@@ -55,6 +63,16 @@ pub(crate) struct EnclosingScope {
     /// §5.4): a body built under it that folds one is refused, since a
     /// carry folds a stream only in the scope that declares it.
     streams: std::collections::BTreeSet<String>,
+    /// The records the scope has, by name, each as the members its
+    /// dotted names give it (`b.lo`, `b.hi` make `b: {lo, hi}`), in the
+    /// order the scope reports them; empty for a scope whose names reach
+    /// the body through the compile's own cascade.
+    records: BTreeMap<String, RecordType>,
+    /// The first member's kept list of each stream of records and each
+    /// product stream of the scope, by the stream's name
+    /// (`phases` → `phases.n`): a stream of members is read by their
+    /// kept lists only, so a refusal that names one names a member's.
+    kept_members: BTreeMap<String, String>,
 }
 
 /// What a name is in the scope a module is built under.
@@ -130,13 +148,55 @@ impl EnclosingScope {
             .streams()
             .iter()
             .flat_map(|s| {
-                s.members.iter().map(|(m, _)| {
-                    if m.is_empty() {
-                        s.name.clone()
-                    } else {
-                        format!("{}__{}", s.name, m.replace('.', "__"))
-                    }
-                })
+                // A stream of members is read by its name as well as by
+                // its members' (`phases`, `phases__mean`).
+                std::iter::once(s.name.clone()).chain(
+                    s.members
+                        .iter()
+                        .filter(|(m, _)| !m.is_empty())
+                        .map(|(m, _)| format!("{}__{}", s.name, m.replace('.', "__"))),
+                )
+            })
+            .collect();
+        // A record of the parent is the members it reports by their
+        // dotted names, outputs and inputs alike (an input `b.lo` is a
+        // member of a record of a scope further out the parent reads). A
+        // stream's kept lists are named the same way and are no record:
+        // the stream is read by its kept lists only.
+        let stream_names: BTreeSet<String> = parent.streams().into_iter().map(|s| s.name).collect();
+        let kept_members = parent
+            .streams()
+            .into_iter()
+            .filter_map(|s| {
+                let (first, _) = s.members.iter().find(|(m, _)| !m.is_empty())?;
+                Some((s.name.clone(), format!("{}.{first}", s.name)))
+            })
+            .collect();
+        let mut members: Vec<(String, Shape)> = Vec::new();
+        for name in parent
+            .output_names()
+            .into_iter()
+            .chain(parent.input_names())
+        {
+            let Some(ScopeName::Wire(ty)) = names.get(&name) else {
+                continue;
+            };
+            let path: Vec<&str> = name.split('.').collect();
+            if path.len() < 2
+                || path.iter().any(|p| p.is_empty())
+                || name.starts_with('_')
+                || stream_names.contains(path[0])
+                || cursors.iter().any(|c| c.name == path[0])
+            {
+                continue;
+            }
+            insert_member(&mut members, &path, *ty);
+        }
+        let records = members
+            .into_iter()
+            .filter_map(|(name, shape)| match shape {
+                Shape::Record(ty) => Some((name, ty)),
+                _ => None,
             })
             .collect();
         Self {
@@ -146,6 +206,8 @@ impl EnclosingScope {
             carried,
             outer: None,
             streams,
+            records,
+            kept_members,
         }
     }
 
@@ -165,6 +227,8 @@ impl EnclosingScope {
             carried: BTreeMap::new(),
             outer,
             streams,
+            records: BTreeMap::new(),
+            kept_members: BTreeMap::new(),
         }
     }
 
@@ -173,6 +237,24 @@ impl EnclosingScope {
     pub(crate) fn is_stream(&self, name: &str) -> bool {
         let flat = name.replace('.', "__");
         self.streams.contains(&flat) || self.outer.as_ref().is_some_and(|o| o.is_stream(&flat))
+    }
+
+    /// The kept list a body names for the stream read as `name` (`xs`,
+    /// `samples.rate`), of this scope or of a scope around it: the read
+    /// itself, written dotted, or for a stream of members, read by its
+    /// name, its first member's (`phases.n`).
+    pub(crate) fn kept_list(&self, name: &str) -> String {
+        let flat = name.replace('.', "__");
+        self.kept_members
+            .get(&flat)
+            .cloned()
+            .or_else(|| {
+                self.outer
+                    .as_ref()
+                    .map(|o| o.kept_list(&flat))
+                    .filter(|k| k.contains('.'))
+            })
+            .unwrap_or_else(|| flat.replace("__", "."))
     }
 
     /// Whether this scope decides the names a body built under it reads:
@@ -202,6 +284,75 @@ impl EnclosingScope {
         }
     }
 
+    /// The name this scope has the wire `read` by, as a body reads it:
+    /// for a member's wire (`b__lo`, `deep__inner__a`) the dotted name the
+    /// scope reports the member by (`b.lo`, type_system.md §8.5), and
+    /// `read` itself otherwise. The dotted name comes first: the one
+    /// wire a scope has by both names is the slot of a `shared` record's
+    /// member (`home__lo`), an input no binder fills, beside the output
+    /// it is reported by (`home.lo`), which the binder reads. `None` for
+    /// a name the scope does not have as one value, or has as one of its
+    /// coordinates.
+    pub(crate) fn scope_name(&self, read: &str) -> Option<String> {
+        if !read.starts_with('_') && read.contains("__") {
+            let dotted = read.replace("__", ".");
+            if self.wire_type(&dotted).is_some() {
+                return Some(dotted);
+            }
+        }
+        self.wire_type(read).is_some().then(|| read.to_string())
+    }
+
+    /// The record of this scope whose flattened name is `read` (`b`, or
+    /// `deep__inner` for a member that is itself a record), when it has
+    /// one.
+    pub(crate) fn record(&self, read: &str) -> Option<&RecordType> {
+        let mut path = read.split("__");
+        let mut ty = self.records.get(path.next()?)?;
+        for member in path {
+            match ty.member(member)? {
+                Shape::Record(inner) => ty = inner,
+                _ => return None,
+            }
+        }
+        Some(ty)
+    }
+
+    /// The records of this scope that a body reads through `reads`, the
+    /// names and member wires it reads undeclared, by name: each whose
+    /// name is the first level of one of them, as the body knows it, each
+    /// member the body's input of the name this scope has the member's
+    /// wire by ([`Self::member_input`]).
+    pub(crate) fn records_read<'a>(
+        &'a self,
+        reads: impl Iterator<Item = &'a str>,
+    ) -> Vec<(String, RecordValue)> {
+        let bases: BTreeSet<&str> = reads.map(|r| r.split("__").next().unwrap_or(r)).collect();
+        self.records
+            .iter()
+            .filter(|(name, _)| bases.contains(name.as_str()))
+            .map(|(name, ty)| {
+                let value = RecordValue::of_inputs(name, ty, &|wire| self.member_input(wire));
+                (name.clone(), value)
+            })
+            .collect()
+    }
+
+    /// The name a body reads the member wire `wire` (`b__lo`) of a
+    /// record of this scope by ([`Self::scope_name`]): the member's
+    /// dotted name (`b.lo`).
+    fn member_input(&self, wire: &str) -> String {
+        self.scope_name(wire)
+            .unwrap_or_else(|| wire.replace("__", "."))
+    }
+
+    /// Whether a body built under this scope reads `read` of it: a name
+    /// or member wire it has ([`Self::scope_name`]), or a record
+    /// ([`Self::record`]).
+    pub(crate) fn reads(&self, read: &str) -> bool {
+        self.scope_name(read).is_some() || self.record(read).is_some()
+    }
+
     /// The cursor named `base` in the nearest scope around the body that
     /// declares it or carries its projections, with that scope's label.
     pub(crate) fn find_cursor(&self, base: &str) -> Option<CursorFound<'_>> {
@@ -229,27 +380,43 @@ impl EnclosingScope {
     /// typed as this scope has it. They are the externs a `for` body gets
     /// for the same reads ([`super::traversal::child_file`]), so a module
     /// body reads its parent's names and its parent's cursor projections
-    /// as a `for` body reads its scope's. A projection whose wire this
-    /// scope does not have is left to the compile, which refuses it
-    /// (`Compiler::projection_refusal`).
+    /// as a `for` body reads its scope's. A member of a record of this
+    /// scope (`b__lo`) is cascaded under the dotted name this scope has it
+    /// by (`b.lo`, [`Self::scope_name`]), and a record read whole (`b`, or
+    /// `deep__inner`) as each of its members, as the binder copies a
+    /// record into a `for` body (type_system.md §8.5). A projection whose
+    /// wire this scope does not have is left to the compile, which
+    /// refuses it (`Compiler::projection_refusal`).
     pub(crate) fn cascade(&self, names: &[String], projections: &[String]) -> Vec<Statement> {
         let span = crate::dsl::lexer::Span::new(0, 0);
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        names
-            .iter()
-            .chain(projections)
-            .filter(|name| seen.insert(name.as_str()))
-            .filter_map(|name| {
-                let ty = self.wire_type(name)?;
-                Some(super::traversal::cascade_extern(name, ty, span))
-            })
-            .collect()
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut out = Vec::new();
+        for read in names.iter().chain(projections) {
+            let wires: Vec<String> = match (self.scope_name(read), self.record(read)) {
+                (Some(name), _) => vec![name],
+                (None, Some(record)) => record
+                    .leaves()
+                    .into_iter()
+                    .map(|(path, _)| self.member_input(&format!("{read}__{path}")))
+                    .collect(),
+                (None, None) => Vec::new(),
+            };
+            for wire in wires {
+                if let Some(ty) = self.wire_type(&wire)
+                    && seen.insert(wire.clone())
+                {
+                    out.push(super::traversal::cascade_extern(&wire, ty, span));
+                }
+            }
+        }
+        out
     }
 
     /// The refusal of the names in `unknown`, which a module body built
     /// under this scope reads and nothing declares: each with the
     /// binding that reads it and where, and the nearest of `known`, the
-    /// module's own names and this scope's, where one is near
+    /// module's own names and this scope's, its records' among them,
+    /// where one is near
     /// ([`nearest_name`](crate::iteration::comprehension::nearest_name),
     /// the suggestion a V3 refusal makes).
     pub(crate) fn undeclared_refusal(
@@ -262,6 +429,7 @@ impl EnclosingScope {
             .iter()
             .map(String::as_str)
             .chain(self.names.iter().flat_map(|n| n.keys().map(String::as_str)))
+            .chain(self.records.keys().map(String::as_str))
             .collect();
         let each: Vec<String> = unknown
             .iter()
@@ -297,6 +465,35 @@ impl EnclosingScope {
              module is to supply it",
         );
         out
+    }
+}
+
+/// Put the member at `path` (`["deep", "inner", "a"]`), of type `ty`,
+/// into `members`, making each record on the way as it is first met.
+fn insert_member(members: &mut Vec<(String, Shape)>, path: &[&str], ty: PortType) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        if !members.iter().any(|(n, _)| n == first) {
+            members.push(((*first).to_string(), Shape::Value(ty)));
+        }
+        return;
+    }
+    let at = match members.iter().position(|(n, _)| n == first) {
+        Some(at) => at,
+        None => {
+            members.push((
+                (*first).to_string(),
+                Shape::Record(RecordType::new(Vec::new())),
+            ));
+            members.len() - 1
+        }
+    };
+    if let Shape::Record(inner) = &mut members[at].1 {
+        let mut inner_members = inner.members().to_vec();
+        insert_member(&mut inner_members, rest, ty);
+        *inner = RecordType::new(inner_members);
     }
 }
 

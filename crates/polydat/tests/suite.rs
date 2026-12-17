@@ -181,6 +181,8 @@ mod optimizer_worked_examples;
 mod output_reads;
 #[path = "panic_reporting.rs"]
 mod panic_reporting;
+#[path = "parent_records.rs"]
+mod parent_records;
 #[path = "permutation_compare.rs"]
 mod permutation_compare;
 #[path = "placeholder_operands.rs"]

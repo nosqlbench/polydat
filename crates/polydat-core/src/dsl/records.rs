@@ -234,6 +234,39 @@ impl RecordValue {
         }
     }
 
+    /// The record `base` of the scope a body is built under, of type
+    /// `ty`, as the body reads it: each member the body's input that
+    /// `input` names for the member's flattened name (`base__m`), the
+    /// name the scope has the member's wire by, which the binder fills
+    /// from the scope (type_system.md §8.5).
+    pub(crate) fn of_inputs(
+        base: &str,
+        ty: &RecordType,
+        input: &dyn Fn(&str) -> String,
+    ) -> RecordValue {
+        let members = ty
+            .members()
+            .iter()
+            .map(|(name, shape)| {
+                let wire = format!("{base}__{name}");
+                match shape {
+                    Shape::Record(inner) => {
+                        MemberValue::Record(RecordValue::of_inputs(&wire, inner, input))
+                    }
+                    // A member is never a function or a comprehension
+                    // (type_system.md §9).
+                    Shape::Value(_) | Shape::Function(_) | Shape::Source => {
+                        MemberValue::Wire(WireRef::input(input(&wire)))
+                    }
+                }
+            })
+            .collect();
+        RecordValue {
+            ty: ty.clone(),
+            members,
+        }
+    }
+
     /// The member `name`, when the record has one of that name.
     pub(crate) fn member(&self, name: &str) -> Option<&MemberValue> {
         let index = self.ty.members().iter().position(|(n, _)| n == name)?;

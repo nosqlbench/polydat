@@ -4907,6 +4907,10 @@ impl Compiler {
         // declares others (polydat_grammar.md §4). Under `strict` each
         // is refused, naming it. A body's names are its parent's, and
         // one its parent does not have is refused as an unknown wire.
+        // The records of the parent a module built under it reads, which
+        // the module knows by their members once its own records are
+        // cleared below.
+        let mut parent_records: Vec<(String, super::records::RecordValue)> = Vec::new();
         if !self.nested {
             let undeclared = self.undeclared_inputs(&canonical)?;
             let inferred = match self.enclosing.clone().filter(|e| e.resolves_names()) {
@@ -4924,14 +4928,22 @@ impl Compiler {
                     // sources and predicates read of the parent, beside a
                     // placeholder or composed from one, reaches it as a
                     // binding's read does.
+                    //
+                    // A member of a record of the parent (`b.lo`, read as
+                    // its wire `b__lo`) and a record read whole (`b`) are
+                    // read of the parent too, by the dotted names the
+                    // parent has them by, unless the module declares the
+                    // record's name itself.
                     let mut undeclared = undeclared;
                     let declared = declared_names(&canonical, &self.input_names);
+                    let base_declared =
+                        |name: &str| declared.contains(name.split("__").next().unwrap_or(name));
                     let mut reads =
                         super::traversal::scope_reads(&canonical.statements, enclosing.names());
                     reads.extend(self.outer_source_reads.iter().cloned());
-                    for name in reads {
-                        if enclosing.has(&name)
-                            && !declared.contains(&name)
+                    for name in reads.clone() {
+                        if enclosing.reads(&name)
+                            && !base_declared(&name)
                             && !undeclared.contains(&name)
                         {
                             undeclared.push(name);
@@ -4940,7 +4952,7 @@ impl Compiler {
                     if !self.infer_coordinates {
                         let unknown: Vec<String> = undeclared
                             .iter()
-                            .filter(|n| !enclosing.has(n))
+                            .filter(|n| !enclosing.has(n) && !enclosing.reads(n))
                             .cloned()
                             .collect();
                         if !unknown.is_empty() {
@@ -4948,7 +4960,37 @@ impl Compiler {
                             return Err(enclosing.undeclared_refusal(&canonical, &unknown, &known));
                         }
                     }
-                    let cascade = enclosing.cascade(&undeclared, &self.outer_projection_wires);
+                    let mut projections: Vec<String> = self.outer_projection_wires.clone();
+                    projections.extend(super::traversal::nested_projection_wires(
+                        &canonical.statements,
+                    ));
+                    projections.retain(|w| !base_declared(w));
+                    // A record is cascaded whole, each of its members, only
+                    // where the module reads it bare; the base of a member
+                    // read (`b` of `b.lo`) reads only that member, which
+                    // the projections cascade.
+                    let whole = super::traversal::bare_reads(&canonical.statements);
+                    let names: Vec<String> = undeclared
+                        .iter()
+                        .filter(|n| {
+                            enclosing.scope_name(n).is_some()
+                                || enclosing.record(n).is_none()
+                                || whole.contains(*n)
+                        })
+                        .cloned()
+                        .collect();
+                    // A record is known by its members wherever the module
+                    // reads its name, so a member it lacks is refused naming
+                    // the members it has.
+                    parent_records = enclosing.records_read(
+                        undeclared
+                            .iter()
+                            .chain(&projections)
+                            .chain(&reads)
+                            .map(String::as_str)
+                            .filter(|n| !base_declared(n)),
+                    );
+                    let cascade = enclosing.cascade(&names, &projections);
                     let cascaded: HashSet<String> = cascade
                         .iter()
                         .filter_map(|s| match s {
@@ -4959,7 +5001,7 @@ impl Compiler {
                     canonical.statements.splice(0..0, cascade);
                     undeclared
                         .into_iter()
-                        .filter(|n| !cascaded.contains(n))
+                        .filter(|n| !cascaded.contains(n) && !enclosing.reads(n))
                         .collect()
                 }
                 None => undeclared,
@@ -4971,6 +5013,11 @@ impl Compiler {
         self.records.clear();
         self.record_outputs.clear();
         self.shared_outputs.clear();
+        // A record of the parent is read by its members, each the extern
+        // of its dotted name the cascade declared (type_system.md §8.5).
+        for (name, value) in parent_records {
+            self.register_record(&name, value);
+        }
         self.const_exprs = scope_consts(&file.statements);
         self.scope_externs = file
             .statements
