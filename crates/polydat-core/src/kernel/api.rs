@@ -847,11 +847,23 @@ pub enum SharedCellError {
         /// The slot named.
         name: String,
     },
+    /// A segmented fold of the kernel's own program is named as a
+    /// `shared` stream of a scope around it, which it would feed
+    /// (carried_folds.md §3.11.6), and does not fit that stream: its
+    /// products are of another type than the stream's elements, or the
+    /// stream is distributed or a product stream.
+    StreamFeed {
+        /// The stream named.
+        name: String,
+        /// Why, naming the products' type and the elements'.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for SharedCellError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SharedCellError::StreamFeed { reason, .. } => write!(f, "{reason}"),
             SharedCellError::StreamOwned { name } => write!(
                 f,
                 "'{name}' is a slot a stream owns, which only the stream's writes put; no cell \

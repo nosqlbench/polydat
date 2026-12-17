@@ -278,6 +278,18 @@ WriteThroughBinding {
 Tuple-target bindings are not write-through shapes. They are left to ordinary
 compiler validation and cannot silently update one shared cell.
 
+A slot of a `shared` stream is not a write-through target either. A child
+binding named as a stream of the scope, `samples := fold(for x in local, …,
+split: …)`, is left as it is written: it is the child's own product stream,
+which the binder links to the scope's stream when the child is bound, so
+that the products its segments close are the elements it contributes, and
+the end of its scope contributes its open segment
+([carried_folds.md](carried_folds.md) §3.11.6). Finalization refuses such a
+fold whose products are not of the stream's element type, or a fold named
+as a distributed stream or a product stream of the scope, naming both
+types; the binding refuses it again for a program bound with `bind_under`,
+as `SharedCellError::StreamFeed`.
+
 ### 3.2 Result bindings
 
 `add_result_bindings` parses result-source statements and applies the same

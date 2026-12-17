@@ -582,7 +582,13 @@ impl<P> SubcontextBuilder<P> {
                     site: context.clone(),
                 });
             }
-            if let Some(in_scope) = in_scope_cells_by_name.get(exp.name.as_str()) {
+            // A `shared` stream's slot is no write-through target: a
+            // segmented fold named as the stream feeds it, linked when the
+            // child is bound (carried_folds.md §3.11.6).
+            if let Some(in_scope) = in_scope_cells_by_name
+                .get(exp.name.as_str())
+                .filter(|c| c.cell.stream_cell().is_none())
+            {
                 // Port type comes from the in-scope cell itself, which
                 // keeps the type its owning ancestor made it with and
                 // is authoritative over the export spec's declared
@@ -820,6 +826,15 @@ impl<P> SubcontextBuilder<P> {
                     wt.source_output
                 )));
             }
+        }
+
+        // A segmented fold named as a `shared` stream of the scope feeds
+        // it, and is refused here, at the build, when it does not fit
+        // that stream (carried_folds.md §3.11.6); a binding checks again.
+        if let Some(defs) = kernel.program().stream_defs()
+            && let Some(reason) = crate::kernel::stream::feed_refusals(defs, in_scope_cells)
+        {
+            return Err(ContractViolation::source(reason));
         }
 
         let program = kernel.program().clone();

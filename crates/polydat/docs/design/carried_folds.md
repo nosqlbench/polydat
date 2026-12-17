@@ -21,7 +21,9 @@ publish, and the owner's end (§3.10.2, §3.11), on the same four
 engines, held by `tests/shared_streams.rs` and the examples
 `streams_shared`, `streams_writers` and `streams_fibers`, and so are
 distributed streams (§3.12, `tests/distributed_streams.rs`, the example
-`streams_distributed`). The examples in this document are written in `text` fences;
+`streams_distributed`), and a child's segments feeding its parent's
+stream (§3.11.6, `tests/child_segments.rs`, the example
+`streams_child_segments`). The examples in this document are written in `text` fences;
 the compiled ones are in the documents above. §14 lists where the build
 departs from this design.
 
@@ -1321,14 +1323,17 @@ A publish appends the outbox as it is, and closes nothing.
 **At a drop:**
 
 - The outbox is published as it is. A segmented writer (a binding of a
-  kernel built under the scope named as the scope's stream, whose
-  products would be its contribution) is not built (§14), so no open
-  segment is closed at a drop.
+  kernel built under the scope named as the scope's stream, §3.11.6)
+  first puts its open segment in the outbox, if it holds an element: the
+  accumulator is already computed, so that is an append of a value, and
+  no step runs.
 - **What is left undone** is anything needing a step in the dropped
-  kernel: its own `extern` streams are not ended, and nothing is folded.
-  A drop delivers what the kernel had appended; it computes nothing.
-  The contribution is applied by whichever kernel next reads the
-  stream or writes it.
+  kernel: its own `extern` streams are not ended, and nothing is folded,
+  so a fold of the kernel's over the product stream that feeds does not
+  see its last product, and the open segment of a level below it is not
+  folded into it. A drop delivers what the kernel had appended and what
+  its segments had accumulated; it computes nothing. The contribution is
+  applied by whichever kernel next reads the stream or writes it.
 - **Ordinary scalar write-throughs** still need a commit, as today.
   They are pulls of `__write_X`, which evaluate and can fail, and a drop
   has nowhere to report a failure. That is the asymmetry, and the
@@ -1339,6 +1344,77 @@ A publish appends the outbox as it is, and closes nothing.
   panicking holder poisoned is recovered, since no holder leaves the
   state half-written (a write runs on a copy and restores it on a
   failure), so an unwinding drop delivers what the kernel appended.
+
+#### 3.11.6 A child's segments feed its parent's stream
+
+A sub-context writes a stream and its products, and the parent kernel
+is a data flow closure over its sub-kernels' streams: a kernel built
+under a scope that declares `shared samples: stream(T, …) := []` binds
+`samples` to a segmented fold of a stream of its own, and the
+products its segments close are the elements it contributes to the
+scope's `samples`.
+
+```text
+// the scope's program
+shared samples: stream(f64, keep: 64) := []
+total := fold(for x in samples, f64_add(_, _), 0.0)
+
+// a child's program, bound under the scope (bind_under, instantiate_under, spawn)
+extern local: stream(f64, keep: 4)
+samples := fold(for x in local, f64_add(_, _), 0.0, split: n == 3)
+```
+
+- **The form** is the one a child writes to a scope's `shared` name with:
+  a binding of the child named as the scope's stream. Its value is a
+  segmented fold (`split:`), which makes a product stream of the
+  child's own; the binder links that product stream to the scope's
+  stream of the same name when the child is bound
+  (`stream::bind_child`), on every construction path: `bind_under`,
+  `instantiate_under`, `spawn`, at any depth. A scope module's build
+  does not rewrite the binding as a write-through
+  (subcontext_construction.md §3.1): a stream's slot is no
+  write-through target.
+- **The child's stream** is any stream of its own: an `extern` stream
+  its host appends to, or a product stream of another of its folds (a
+  cascade inside the child, whose last level feeds the scope).
+- **Each product goes to the child's outbox** for the scope's stream at
+  the write that closes it, in the order the products close, and is
+  published by the one publish (§3.11.3): at the child's
+  `commit_write_throughs`, which applies it, and at its drop. A
+  product is one element of the scope's stream.
+- **The end of the child's scope** contributes the open segment, if it
+  holds at least one element, as the last product:
+  - **at its drop and at `release_child`**: the open accumulator is
+    already computed, so it is appended to the outbox as a value, with
+    no step run, and published as the outbox is. Not done at a drop:
+    anything that would run a step. A fold of the child's over its own
+    product stream does not see the last product, the split is not
+    evaluated, and the open segment of a level below the one that feeds
+    (a cascade inside the child) is not folded into it. `release_child`
+    starts the open segment again, empty, and puts its slots, so what the
+    child appends after it is contributed once;
+  - **at its last commit**: when the child's host ends the child's own
+    stream (`end_stream`), the end flushes the open segment as any end
+    does (§3.10.1), through every cascade of the child, and the commit
+    after it publishes the final product.
+- **Type.** The products are of the scope stream's element type, member
+  by member; a fold whose products are of another type is refused at the
+  module's build (`SubcontextBuilder::finalize`) and at the binding
+  (`SharedCellError::StreamFeed`), naming both types.
+- **A fork of a feeding child** copies its streams, its closed products
+  and its open segment, as a fork copies any state that is not shared
+  (§3.11.2), and starts with an empty outbox. The open segment it copies
+  is the original's to contribute: the elements in it were appended to
+  the original, which contributes them once. So the fork contributes it
+  neither at its drop nor in a later product: its first write starts its
+  own open segment again, empty, as part of that write, and a fork
+  dropped before it writes contributes nothing.
+- **After the owner's end**, a commit's publish is refused and a drop's
+  is discarded and counted (§3.11.4).
+- **A distributed stream is not fed**: the binding is refused. Its folds
+  run at each kernel's appends (§3.12), and a drop runs no fold, so the
+  open segment could not be contributed at a drop. A fold over a
+  distributed stream still takes no `split:` (§14).
 
 ### 3.12 Distributed streams
 
@@ -1476,7 +1552,7 @@ remains:
 | `false`/`true` as a split | a meaning for a literal | no token |
 | `distributed: true` | named argument of the stream type | makes the stream and its folds inherited by sub-kernels (§3.12) |
 | `shared x: stream(…) := []` | the typed `shared` form, with `[]` meaning the empty history | no token (§3.11.1) |
-| a child binding named as a parent's shared stream | the shared write-through rewrite, applied to a stream | no token (§3.11.1) |
+| a child binding named as a parent's shared stream | the form a child writes a scope's `shared` name with, applied to a stream: its segmented fold feeds the stream | no token (§3.11.6) |
 
 The only production added is the stream type's:
 
@@ -2332,11 +2408,18 @@ differs from the text above:
   cell publishes, each linked back to it (`SharedCell::link_stream`).
   A kernel built under the scope finds the stream by the cell of its
   count, `__stream_count_<name>`, among the cells in its scope.
-- **A child binding named as the scope's stream** (§3.11.1, "the shared
-  write-through rewrite applied to a stream", a segmented writer) is not
-  built: a kernel built under the scope writes the scope's stream by
-  host appends alone, and its outbox holds the elements it appended.
-  §3.11.5's open segment closed at a drop therefore has no case.
+- **A child binding named as the scope's stream** (§3.11.6) is the
+  child's own product stream, which the binder links to the scope's
+  stream (`Feed`, `stream::bind_child`): the binding is not rewritten as
+  a scalar write-through is (subcontext_construction.md §3.1). A kernel
+  that feeds a stream does not carry the scope's stream past it, as any
+  kernel that declares the name does not, so a kernel built under it
+  reads its product stream and writes the scope's stream by neither
+  host appends nor a fold of its own. A product with no value is
+  contributed as the type's zero, as a product stream keeps it.
+  `Kernel::init` restarting a feeding carry that reads a `const`, and
+  `reset_inputs`, drop the open segment as they do for any carry: it is
+  not contributed.
 - **The engine a contribution runs on** is that of the kernel that made
   the cell, whichever kernel applies it, so a contribution answers the
   same whoever applies it.

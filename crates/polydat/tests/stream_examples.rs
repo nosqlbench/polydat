@@ -64,6 +64,7 @@ fn every_stream_example_answers_what_its_comments_state() {
         "streams_writers.polydat",
         "streams_fibers.polydat",
         "streams_distributed.polydat",
+        "streams_child_segments.polydat",
     ] {
         assert!(examples.iter().any(|(n, _)| n == name), "{name} is missing");
     }

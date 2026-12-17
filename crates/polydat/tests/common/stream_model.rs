@@ -245,4 +245,51 @@ impl SharedModel {
         let lo = self.applied.len().saturating_sub(keep);
         self.applied[lo..].to_vec()
     }
+
+    /// A child's appends to its own stream, folded by `feeder`, whose
+    /// closed segments' sums go to the child's outbox as they close
+    /// (carried_folds.md §3.11.6).
+    pub fn feed(&mut self, writer: &str, feeder: &mut Feeder, batch: &[f64]) {
+        for &x in batch {
+            if feeder.n == feeder.size {
+                self.append(writer, &[feeder.open]);
+                (feeder.open, feeder.n) = (0.0, 0);
+            }
+            feeder.open += x;
+            feeder.n += 1;
+        }
+    }
+
+    /// The end of the child's scope (its drop, `release_child`, or the
+    /// end of its own stream): its open segment, when it holds an
+    /// element, goes to its outbox as its last product, and the segment
+    /// starts again.
+    pub fn end_feeder(&mut self, writer: &str, feeder: &mut Feeder) {
+        if feeder.n > 0 {
+            self.append(writer, &[feeder.open]);
+        }
+        (feeder.open, feeder.n) = (0.0, 0);
+    }
+}
+
+/// A child's segmented sum by `split: n == size` over a stream of its
+/// own, whose products feed a `shared` stream of the scope
+/// (carried_folds.md §3.11.6): the element that finds `size` in the
+/// open segment opens the next.
+#[derive(Debug, Clone)]
+pub struct Feeder {
+    pub size: u64,
+    /// The open segment's sum, and how many elements it holds.
+    pub open: f64,
+    pub n: u64,
+}
+
+impl Feeder {
+    pub fn new(size: u64) -> Self {
+        Feeder {
+            size,
+            open: 0.0,
+            n: 0,
+        }
+    }
 }

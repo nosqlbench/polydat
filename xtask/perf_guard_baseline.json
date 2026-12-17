@@ -4,12 +4,12 @@
     {
       "cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
       "instructions_per_cycle": {
-        "conversions/closures": 1833.0,
-        "conversions/interpreter": 1627.0,
-        "conversions/native": 1313.0,
+        "conversions/closures": 1814.0,
+        "conversions/interpreter": 1626.0,
+        "conversions/native": 1288.0,
         "conversions/pure-native": 1698.0,
-        "ladder/closures": 2252.0,
-        "ladder/interpreter": 1758.0,
+        "ladder/closures": 2141.0,
+        "ladder/interpreter": 1755.0,
         "ladder/native": 1010.0,
         "ladder/pure-native": 921.0
       },

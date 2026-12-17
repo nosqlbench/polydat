@@ -47,6 +47,8 @@ mod broadcast_cells;
 mod build_refused_sources;
 #[path = "build_warnings.rs"]
 mod build_warnings;
+#[path = "child_segments.rs"]
+mod child_segments;
 #[path = "compile_determinism.rs"]
 mod compile_determinism;
 #[path = "compile_events.rs"]

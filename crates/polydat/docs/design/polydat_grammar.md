@@ -1876,6 +1876,17 @@ combines; its folds are in the monoid form, a lift (`map:`), a combine
 (the step) and an identity (`init`) ([carried_folds.md](carried_folds.md)
 §3.12).
 
+A kernel built under the scope that binds the stream's name to a
+segmented fold of a stream of its own (`latencies := fold(for x in
+local, …, split: …)`) feeds the scope's stream: each product its
+segments close is one element it contributes, through its outbox, and
+the end of its scope (its drop, `release_child`) contributes its open
+segment, if it holds an element. This is the form a child writes a
+scope's `shared` name with, a binding of the name; for a stream its
+value is a segmented fold whose products are of the stream's element
+type, which the build and the binding check, and the stream is not
+distributed ([carried_folds.md](carried_folds.md) §3.11.6).
+
 ```polydat compile
 input cycle: u64
 shared latencies: stream(u64, keep: 16) := []

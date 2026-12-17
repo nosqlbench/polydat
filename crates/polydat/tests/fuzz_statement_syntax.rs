@@ -562,6 +562,11 @@ const STREAMS: &[Form] = &[
          st_c2n := stream_count(st_c2)\n",
     ),
     form(
+        "a child's feeding fold, alone: segments of its own stream, `keep:` left at 1",
+        "st_fd := fold(for x in st_xs, f64_add(_, _), 0.0, split: n == 3)\n\
+         st_fdn := stream_count(st_fd) + (@X@)\nst_fdo := stream_open(st_fd)\nst_fdk := st_fd\n",
+    ),
+    form(
         "a stream of records, split on one member, accumulating another",
         "st_rs := fold(for r in st_rec, welford_step, welford_init(), map: r.a, \
          split: r.b != prev.b, keep: 4)\nst_rsm := st_rs.mean\n",

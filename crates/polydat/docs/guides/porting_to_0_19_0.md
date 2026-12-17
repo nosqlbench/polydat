@@ -58,7 +58,7 @@ Nothing that compiled under 0.18.0 stops compiling.
 | `WriteError` has the variant `Stream { stream, reason: StreamRefusal }`, a refused stream write or a host write to a slot a stream owns; `WriteError` is `#[non_exhaustive]`, so a match with a wildcard arm compiles as before | a host that names every variant | handle `Stream` |
 | `ScopeKernel::commit_write_throughs` commits its kernel whether or not the module has write-through bindings, where it returned at once for a module with none: a kernel's commit then publishes its appends to the `shared` streams of the scopes around it (Part 3), and for a kernel with no write-through and no such append it does nothing, as before | a host that relied on the early return | nothing |
 | `ScopeKernel::release_child` publishes what the released child appended to the `shared` streams of the scopes around it and did not commit, as the child's drop would (Part 3); it removed the registry entry alone. Its signature is unchanged | a host that releases a child that appended to a `shared` stream | nothing |
-| `SharedCellError` has the variant `StreamOwned { name }`: `attach_shared_cell` on a slot a stream owns is refused with it. `WriteThroughError` has the variant `Stream { stream, error }`, a contribution to a `shared` stream that a commit had refused or that failed when the commit applied it. `StreamRefusal` has `NotOwner`. Each enum is `#[non_exhaustive]` | a host that names every variant | handle the variants |
+| `SharedCellError` has the variant `StreamOwned { name }`: `attach_shared_cell` on a slot a stream owns is refused with it, and `StreamFeed { name, reason }`: a binding of a kernel whose segmented fold is named as a `shared` stream of the scope and does not fit it. `WriteThroughError` has the variant `Stream { stream, error }`, a contribution to a `shared` stream that a commit had refused or that failed when the commit applied it. `StreamRefusal` has `NotOwner`. Each enum is `#[non_exhaustive]` | a host that names every variant | handle the variants |
 | `Kernel::streams` lists, after the kernel's own streams, the `shared` input streams of the scopes around it that the kernel may append to, and `StreamInfo` has the fields `shared`, `contributions`, `failed` and `dropped` | a host that builds a `StreamInfo` or expects only the kernel's own streams | add the fields; filter by `shared` |
 | The standard library has seven modules more for distributed streams, `welford_of`, `welford_merge`, `kahan_of`, `kahan_merge`, `extremum_of`, `min_merge` and `max_merge` (`reducers.polydat`, Part 3). A program's module of one of these names is the one its calls reach, as before; a directory's file of one is recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
 | A refusal of a module's inlined body, and a label of a node the body places, name the body's names as the body writes them ([module_system.md](../design/module_system.md) §8): ``f_w(g: fn() -> Welford, …) := { m := g().nomem }`` was refused with ``` `__f_w_0_g().nomem` … `__f_w_0_g()` has members ``` and is refused with ``` `g().nomem` … `g()` has members ```, and a body's binding `t` read as `t.nomem`, as `t + 1.0` or as `hash(t)` was ``` `.f_0_t` ``` or ``` `__f_0_t` ``` and is `` `t` ``. A member read of a call of an unknown function, `nosuc(cycle).mean`, was refused with ``` `nosuc(cycle)` is a u64, not a record, so it has no member `mean` ``` and is refused as the unknown function, ``unknown function: 'nosuc'`` with ``Did you mean 'cos'?`` | a tool or a test that matched the old text | match the new text |
@@ -182,6 +182,27 @@ Nothing that compiled under 0.18.0 stops compiling.
   takes no lock and no shared atomic; a clean read of a fold over a
   shared stream costs what a read of a `shared` register costs. A drop
   during a panic's unwinding publishes too.
+- **A child's segments feed its parent's stream**
+  ([carried_folds.md](../design/carried_folds.md) §3.11.6; the example
+  `examples/streams_child_segments.polydat`; the tests
+  `tests/child_segments.rs`). In a kernel built under a scope that
+  declares `shared samples: stream(T, …) := []`, on any path
+  (`bind_under`, `instantiate_under`, `spawn`, at any depth), a binding
+  `samples := fold(for x in local, step, init, split: …)` over a stream
+  of the kernel's own (an `extern` its host appends to, or a product
+  stream of another of its folds) feeds the scope's stream: each product
+  its segments close goes to its outbox as it closes, published at its
+  commit and at its drop, and the end of its scope (its drop,
+  `release_child`) contributes its open segment, if it holds an element,
+  as the accumulator already computed, with no step run; ending its own
+  stream closes the segment as any end does, and the next commit
+  publishes it. The products are of the stream's element type, refused
+  otherwise at a module's build and at the binding, naming both types; a
+  distributed stream is not fed. A fork of a feeding child copies its
+  open segment and leaves contributing it to the original: its own
+  segment starts at its first write, so every element arrives once. A
+  scope module's build no longer rewrites a binding named as a `shared`
+  stream as a write-through.
 - **Distributed streams** ([carried_folds.md](../design/carried_folds.md)
   §3.12; the example `examples/streams_distributed.polydat`; the tests
   `tests/distributed_streams.rs`). `shared xs: stream(f64, distributed:

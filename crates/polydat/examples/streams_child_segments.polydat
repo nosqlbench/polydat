@@ -1,0 +1,83 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_child_segments.polydat — a child's segments feed the stream
+// its parent owns (carried_folds.md §3.11.6).
+//
+// The scope declares a `shared` stream, `samples`. A kernel built under
+// the scope (`bind_under`, `instantiate_under`, `spawn`, at any depth)
+// binds the same name to a segmented fold of a stream of its own:
+//
+//     extern local: stream(f64, keep: 4)
+//     samples := fold(for x in local, f64_add(_, _), 0.0, split: n == 3)
+//
+// The child's host appends to `local`. Each segment of three the child
+// closes is one element of the scope's `samples`: it goes to the
+// child's outbox when it closes, and reaches the scope when the child
+// commits (`commit_write_throughs`) or is dropped, as any writer's
+// appends do. The scope folds the children's products further: here,
+// their total, and a cascade, `pairs`, of two products each.
+//
+// Two children append; nothing is in the scope's stream yet.
+//
+//: child a with extern local: stream(f64, keep: 4); samples := fold(for x in local, f64_add(_, _), 0.0, split: n == 3)
+//: child b with extern local: stream(f64, keep: 4); samples := fold(for x in local, f64_add(_, _), 0.0, split: n == 3)
+//: on a append local [1.0, 2.0, 3.0, 4.0]
+//: on b append local [10.0, 20.0]
+//: expect count = 0
+//
+// `a` closed one segment, `[1, 2, 3]`, and `4` opens the next. Its
+// commit contributes the closed one. `b` has closed none, so its commit
+// contributes nothing.
+//
+//: commit a
+//: expect kept = [6.0]
+//: commit b
+//: expect count = 1
+//
+// The end of a child's scope contributes its open segment, if it holds
+// an element: its drop appends the open accumulator, already computed,
+// and runs no step.
+//
+//: drop a
+//: expect kept = [6.0, 4.0]
+//
+// A child that ends its own stream closes its open segment as the end
+// of any stream does, and its next commit contributes it. Nothing is
+// open afterwards, so its drop contributes nothing more.
+//
+//: on b append local [30.0, 40.0]
+//: on b end local
+//: commit b
+//: expect kept = [6.0, 4.0, 60.0, 40.0]
+//
+// The scope's own cascade over what the children sent has closed one
+// pair, `[6, 4]`; the second, `[60, 40]`, is open until a fifth
+// product arrives.
+//
+//: expect pairs = [10.0]
+//: drop b
+//: expect count = 4
+//: expect total = 110.0
+//
+// After the scope ends the stream, a child's commit of a closed segment
+// is refused, and its drop, which holds that segment and its open one,
+// is discarded and counted.
+//
+//: child c with extern local: stream(f64, keep: 4); samples := fold(for x in local, f64_add(_, _), 0.0, split: n == 3)
+//: on c append local [5.0, 5.0, 5.0, 5.0]
+//: end samples
+//: commit c refused
+//: drop c
+//: expect count = 4
+//: expect dropped = 1
+
+input cycle: u64
+
+shared samples: stream(f64, keep: 16) := []
+
+total := fold(for x in samples, f64_add(_, _), 0.0)
+count := stream_count(samples)
+kept := samples
+pairs := fold(for x in samples, f64_add(_, _), 0.0, split: n == 2, keep: 8)
+dropped := stream_dropped(samples)

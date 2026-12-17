@@ -624,6 +624,31 @@ pub struct StreamsState {
     /// The kernel's instance of each distributed stream of a scope it is
     /// built under, or of its own scope's for a fork (§3.12).
     instances: Vec<Instance>,
+    /// The product streams of the kernel's own program that feed a
+    /// `shared` stream of a scope around it (§3.11.6).
+    feeds: Vec<Feed>,
+}
+
+/// A product stream of a kernel's own program named as a `shared` input
+/// stream of a scope around the kernel (carried_folds.md §3.11.6): the
+/// products its segmented fold closes are the elements the kernel
+/// contributes to that stream, each to the kernel's outbox for it at the
+/// write that closes it; the end of the kernel's scope (its drop, or
+/// `release_child`) contributes the open segment, if it holds an
+/// element.
+#[derive(Debug, Clone)]
+struct Feed {
+    /// The product stream, of the kernel's own streams.
+    product: usize,
+    /// The carry that makes it.
+    carry: usize,
+    /// The scope's stream: its cell, and its index there.
+    cell: Arc<StreamCell>,
+    stream: usize,
+    /// Whether the open segment is another kernel's to contribute: a
+    /// fork's, which copies the open segment of the kernel it was forked
+    /// from, until its first write starts its own (§3.11.6).
+    inherited: bool,
 }
 
 impl Clone for StreamsState {
@@ -636,8 +661,47 @@ impl Clone for StreamsState {
             owner: false,
             outboxes: Vec::new(),
             instances: self.instances.iter().map(Instance::fork).collect(),
+            feeds: self
+                .feeds
+                .iter()
+                .map(|f| Feed {
+                    inherited: true,
+                    ..f.clone()
+                })
+                .collect(),
         }
     }
+}
+
+impl Drop for StreamsState {
+    /// The end of the kernel's scope: the open segment of each fold that
+    /// feeds a scope's stream, when it holds an element, goes to the
+    /// kernel's outbox as a final product, an append of the accumulator
+    /// already computed, which runs no step; then each outbox's own drop
+    /// publishes it (§3.10.2, §3.11.5).
+    fn drop(&mut self) {
+        self.flush_feeds();
+    }
+}
+
+/// The outbox among `outboxes` for stream `stream` of `cell`, made when
+/// there is none.
+fn outbox_for<'a>(
+    outboxes: &'a mut Vec<Outbox>,
+    cell: &Arc<StreamCell>,
+    stream: usize,
+) -> &'a mut Outbox {
+    let at = match outboxes
+        .iter()
+        .position(|o| Arc::ptr_eq(&o.cell, cell) && o.stream == stream)
+    {
+        Some(at) => at,
+        None => {
+            outboxes.push(Outbox::new(cell.clone(), stream));
+            outboxes.len() - 1
+        }
+    };
+    &mut outboxes[at]
 }
 
 /// The input positions of the owned slots, per stream and per carry.
@@ -711,7 +775,36 @@ impl StreamsState {
             owner: true,
             outboxes: Vec::new(),
             instances: Vec::new(),
+            feeds: Vec::new(),
         }
+    }
+
+    /// Put each feeding fold's open segment, when it holds an element and
+    /// is this kernel's to contribute, into the outbox for the scope's
+    /// stream as a final product: the accumulator as it stands, with no
+    /// step run. Answers the carries whose open segment it took, which
+    /// the caller starts again or drops with the kernel.
+    fn flush_feeds(&mut self) -> Vec<usize> {
+        let StreamsState {
+            data,
+            outboxes,
+            feeds,
+            ..
+        } = self;
+        let mut flushed = Vec::new();
+        for feed in feeds.iter() {
+            let carry = &data.carries[feed.carry];
+            if feed.inherited || carry.n == 0 {
+                continue;
+            }
+            let Some(acc) = &carry.acc else {
+                continue;
+            };
+            let none = acc.iter().any(|v| matches!(v, Value::None));
+            outbox_for(outboxes, &feed.cell, feed.stream).push_one(acc, none);
+            flushed.push(feed.carry);
+        }
+        flushed
     }
 
     /// The state of a kernel whose program declares no stream, which
@@ -745,6 +838,7 @@ impl StreamsState {
             owner: false,
             outboxes: Vec::new(),
             instances: self.instances.iter().map(Instance::fork).collect(),
+            feeds: Vec::new(),
         }
     }
 }
@@ -883,6 +977,30 @@ impl Elements {
             (Elements::Str(v), Value::VecStr(b)) => v.extend_from_slice(b),
             (Elements::Str(v), Value::Str(x)) => v.push(x.clone()),
             _ => debug_assert!(false, "a batch the write admitted"),
+        }
+    }
+
+    /// Append one element, the type's zero when `leaf` is no value of
+    /// it.
+    fn push_leaf(&mut self, leaf: &Value) {
+        match self {
+            Elements::U64(v) => v.push(match leaf {
+                Value::U64(x) => *x,
+                _ => 0,
+            }),
+            Elements::I64(v) => v.push(match leaf {
+                Value::I64(x) => *x,
+                _ => 0,
+            }),
+            Elements::F64(v) => v.push(match leaf {
+                Value::F64(x) => *x,
+                _ => 0.0,
+            }),
+            Elements::Bool(v) => v.push(matches!(leaf, Value::Bool(true))),
+            Elements::Str(v) => v.push(match leaf {
+                Value::Str(x) => x.clone(),
+                _ => Arc::from(""),
+            }),
         }
     }
 
@@ -1765,9 +1883,18 @@ pub(crate) fn commit(k: &mut (impl Kernel + ?Sized)) -> Result<(), WriteError> {
 }
 
 /// Publish every outbox of `k` as its drop would, with no step run: what
-/// `ScopeKernel::release_child` does to the child it releases.
+/// `ScopeKernel::release_child` does to the child it releases. A fold of
+/// `k`'s that feeds a scope's stream contributes its open segment, if it
+/// holds an element, as its last product, and starts it again (§3.11.6).
 pub(crate) fn release(k: &mut (impl Kernel + ?Sized)) {
     if let Some(mut state) = take(k) {
+        // The end of the kernel's scope: each feeding fold's open segment
+        // is its last product, and the segment starts again, empty, so
+        // what the kernel appends after it is contributed once.
+        let flushed = state.flush_feeds();
+        for &c in &flushed {
+            start_segment(&mut state.data.carries[c]);
+        }
         for outbox in &mut state.outboxes {
             let _ = outbox.publish(Trigger::Drop);
         }
@@ -1775,7 +1902,17 @@ pub(crate) fn release(k: &mut (impl Kernel + ?Sized)) {
         for instance in &mut state.instances {
             instance.release();
         }
+        let defs = state.defs.clone();
+        let writes: Vec<(String, Value)> = flushed
+            .iter()
+            .flat_map(|&c| acc_writes(&defs.carries[c], &state.data.carries[c]))
+            .collect();
         put_back(k, state);
+        // The open segment's slots, put as any write puts them; no step
+        // runs.
+        for (name, value) in writes {
+            let _ = put_named(k, &name, value);
+        }
     }
 }
 
@@ -1814,7 +1951,10 @@ fn acc_values(def: &CarryDef, data: &CarryData) -> Vec<Value> {
 /// Run one write of `data`, through `pull` for the constants a carry
 /// reads, and keep it only when every carry succeeded: on a failure the
 /// data is as before. What the write reached is left in its scratch
-/// (`Scratch::touched_streams`, `Scratch::touched_carries`).
+/// (`Scratch::touched_streams`, `Scratch::touched_carries`), and the
+/// caller trims the streams ([`trim`]) once it has read what the write
+/// appended. Each carry of `restart` starts its open segment again
+/// first, as part of the write: a fork's feeding fold (§3.11.6).
 ///
 /// The write runs on the state itself. What a failure undoes is noted
 /// in storage the scratch keeps from one write to the next: each
@@ -1826,6 +1966,7 @@ fn run(
     defs: &Arc<StreamDefs>,
     data: &mut Data,
     op: Write<'_>,
+    restart: &[usize],
     pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
 ) -> Result<(), WriteError> {
@@ -1850,7 +1991,7 @@ fn run(
         scratch.saved_mask.resize(carries.len(), false);
     }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        apply(defs, data, pull, engine, op)
+        apply(defs, data, pull, engine, op, restart)
     }));
     let failure = match outcome {
         Ok(Ok(())) => None,
@@ -1888,14 +2029,17 @@ fn run(
         }
         return Err(e);
     }
-    // Trim each stream to what it keeps, once a column holds twice that,
-    // so a trim moves each element once.
+    Ok(())
+}
+
+/// After a write that succeeded: trim each stream to what it keeps, once
+/// a column holds twice that, so a trim moves each element once.
+fn trim(defs: &StreamDefs, data: &mut Data) {
     for (def, d) in defs.streams.iter().zip(data.streams.iter_mut()) {
         for column in &mut d.kept {
             column.trim(def.keep);
         }
     }
-    Ok(())
 }
 
 /// The slots the last write reached and the value each is put, by what
@@ -1957,10 +2101,19 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
     }
     let engine = k.engine();
     let defs = state.defs.clone();
+    // A fork's feeding fold starts its own open segment at its first
+    // write: the one it copied is the kernel's it was forked from.
+    let restart: Vec<usize> = state
+        .feeds
+        .iter()
+        .filter(|f| f.inherited)
+        .map(|f| f.carry)
+        .collect();
     let outcome = run(
         &defs,
         &mut state.data,
         op,
+        &restart,
         &mut |name| pull_named(k, name),
         engine,
     );
@@ -1968,6 +2121,10 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
         put_back(k, state);
         return Err(e);
     }
+    if !state.feeds.is_empty() {
+        feed_products(&mut state);
+    }
+    trim(&defs, &mut state.data);
     owned_writes(&defs, &mut state.data);
     let mut writes = std::mem::take(&mut state.data.scratch.writes);
     let slots = state.slots.clone().expect("resolved above");
@@ -1988,6 +2145,34 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
     result
 }
 
+/// The products the last write closed on each product stream that feeds
+/// a scope's stream, to the kernel's outbox for it, in the order they
+/// closed: views of the product stream's window, which still holds them
+/// all before the write's trim.
+fn feed_products(state: &mut StreamsState) {
+    let StreamsState {
+        data,
+        outboxes,
+        feeds,
+        ..
+    } = state;
+    for feed in feeds.iter_mut() {
+        feed.inherited = false;
+        let before = data.scratch.saved_streams[feed.product].0;
+        let d = &data.streams[feed.product];
+        let added = (d.count - before) as usize;
+        if added == 0 {
+            continue;
+        }
+        let lists: Vec<Value> = d
+            .kept
+            .iter()
+            .map(|column| column.view(column.len() - added, column.len()))
+            .collect();
+        outbox_for(outboxes, &feed.cell, feed.stream).push(&lists);
+    }
+}
+
 /// The write's effect on `data`: the new elements, every carry over
 /// them in the cascade's order, the closes and the ends. What it reached
 /// is marked in the scratch.
@@ -1997,6 +2182,7 @@ fn apply(
     pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
     op: Write<'_>,
+    restart: &[usize],
 ) -> Result<(), WriteError> {
     {
         let t = &mut data.scratch;
@@ -2004,6 +2190,11 @@ fn apply(
         t.touched_streams.resize(defs.streams.len(), false);
         t.touched_carries.clear();
         t.touched_carries.resize(defs.carries.len(), false);
+    }
+    for &c in restart {
+        save_carry(data, c);
+        start_segment(&mut data.carries[c]);
+        data.scratch.touched_carries[c] = true;
     }
     match op {
         Write::Append(batches) => {
@@ -2326,6 +2517,17 @@ fn advance(
     }
     data.carries[c].folded = to;
     Ok(())
+}
+
+/// Start a segmented carry's open segment again, empty: its accumulator
+/// at its start, no element, no first. The previous element is the
+/// stream's, and stays.
+fn start_segment(carry: &mut CarryData) {
+    if carry.acc.is_some() {
+        restart(carry);
+    }
+    carry.n = 0;
+    carry.first = None;
 }
 
 /// Set a carry's accumulator to its start, in the storage it has.
@@ -2820,7 +3022,8 @@ impl StreamCell {
                 .and_then(|c| c.get(name).cloned())
                 .unwrap_or(Value::None)
         };
-        run(&self.defs, data, op, &mut pull, self.engine)?;
+        run(&self.defs, data, op, &[], &mut pull, self.engine)?;
+        trim(&self.defs, data);
         self.publish_written(data)
     }
 
@@ -3111,6 +3314,16 @@ impl Outbox {
     fn push(&mut self, lists: &[Value]) {
         for (column, batch) in self.columns.iter_mut().zip(lists) {
             column.extend(batch);
+        }
+    }
+
+    /// Append one element, a product's leaves, each kept as its type's
+    /// zero when it has no value (or when `none`, a product with no
+    /// value), as a product stream keeps it (§14).
+    fn push_one(&mut self, leaves: &[Value], none: bool) {
+        for (i, column) in self.columns.iter_mut().enumerate() {
+            let leaf = leaves.get(i).filter(|_| !none).unwrap_or(&Value::None);
+            column.push_leaf(leaf);
         }
     }
 
@@ -3653,6 +3866,138 @@ fn acc_data(acc: &[Value]) -> CarryData {
     }
 }
 
+/// The `shared` input stream named `name` of a scope around a kernel
+/// whose scope holds `cells`, found by its count's cell: its cell and
+/// its index there.
+fn scope_stream(
+    cells: &[crate::kernel::SharedCellEntry],
+    name: &str,
+) -> Option<(Arc<StreamCell>, usize)> {
+    let anchor = anchor_name(name);
+    cells.iter().filter(|e| e.name == anchor).find_map(|e| {
+        let cell = e.cell.stream_cell()?;
+        let s = cell.defs.index_of(name)?;
+        Some((cell, s))
+    })
+}
+
+/// The members of `def`'s elements, as a refusal names them.
+fn element_type(def: &StreamDef) -> String {
+    match def.columns.as_slice() {
+        [c] if c.member.is_empty() => c.ty.to_string(),
+        columns => format!(
+            "{{{}}}",
+            columns
+                .iter()
+                .map(|c| format!("{}: {}", c.member, c.ty))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Why the product stream `product` of a kernel's own program does not
+/// feed `target`, the `shared` stream of the same name of a scope around
+/// it (§3.11.6), or `None` when it does: `target` is an input stream,
+/// not distributed, whose elements are of the products' type, member by
+/// member.
+fn feed_refusal(product: &StreamDef, target: &StreamDef) -> Option<String> {
+    let name = &product.name;
+    if target.producer.is_some() {
+        return Some(format!(
+            "`{name}` is the product stream of a segmented fold of the scope around this kernel,              which its own segments fill; a fold of this kernel's feeds a `shared` input stream"
+        ));
+    }
+    if target.distributed {
+        return Some(format!(
+            "`{name}` of the scope around this kernel is a distributed stream, whose folds each              kernel runs at its own appends, and a drop runs no fold, so its open segment could              not be contributed; a segmented fold feeds a `shared` stream that is not distributed              (carried_folds.md §3.11.6)"
+        ));
+    }
+    let same = product.columns.len() == target.columns.len()
+        && product
+            .columns
+            .iter()
+            .zip(&target.columns)
+            .all(|(p, t)| p.ty == t.ty && (p.member == t.member || target.columns.len() == 1));
+    (!same).then(|| {
+        format!(
+            "this kernel's segmented fold `{name}` makes products of type {}, and the `shared`              stream `{name}` of the scope around it has elements of type {}; a fold that feeds              a scope's stream makes products of its element type (carried_folds.md §3.11.6)",
+            element_type(product),
+            element_type(target)
+        )
+    })
+}
+
+/// Why a program whose streams are `defs` cannot be built under a scope
+/// whose cells are `cells`: a segmented fold of its named as a `shared`
+/// stream of the scope, which it would feed, that does not fit that
+/// stream ([`feed_refusal`]). What a scope module's build checks
+/// (`SubcontextBuilder::finalize`), and a binding checks again.
+pub(crate) fn feed_refusals(
+    defs: &StreamDefs,
+    cells: &[crate::kernel::SharedCellEntry],
+) -> Option<String> {
+    defs.streams
+        .iter()
+        .filter(|d| d.producer.is_some() && !d.shared)
+        .find_map(|d| {
+            let (cell, s) = scope_stream(cells, &d.name)?;
+            feed_refusal(d, &cell.defs.streams[s])
+        })
+}
+
+/// Record on `child`, bound under `outer`, each product stream of its own
+/// program named as a `shared` input stream of a scope around it, which
+/// its segmented fold feeds (§3.11.6); refused when one does not fit
+/// that stream.
+fn bind_feeds(
+    child: &mut dyn Kernel,
+    outer: &dyn Kernel,
+) -> Result<(), crate::kernel::SharedCellError> {
+    let Some(state) = view(child) else {
+        return Ok(());
+    };
+    let products: Vec<usize> = state
+        .defs
+        .streams
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.producer.is_some() && !d.shared)
+        .map(|(i, _)| i)
+        .collect();
+    if products.is_empty() {
+        return Ok(());
+    }
+    let cells = outer.cells_in_scope();
+    let mut feeds = Vec::new();
+    for product in products {
+        let def = &state.defs.streams[product];
+        let Some((cell, stream)) = scope_stream(&cells, &def.name) else {
+            continue;
+        };
+        if let Some(reason) = feed_refusal(def, &cell.defs.streams[stream]) {
+            return Err(crate::kernel::SharedCellError::StreamFeed {
+                name: def.name.clone(),
+                reason,
+            });
+        }
+        feeds.push(Feed {
+            product,
+            carry: def.producer.expect("a product stream"),
+            cell,
+            stream,
+            inherited: false,
+        });
+    }
+    if feeds.is_empty() {
+        return Ok(());
+    }
+    let mut state = take(child).expect("viewed above");
+    state.feeds.extend(feeds);
+    put_back(child, state);
+    Ok(())
+}
+
 /// Give `child`, bound under `outer`, its instance of every distributed
 /// stream visible at `outer` that `child`'s program does not declare
 /// (§3.12): of `outer`'s own program's, publishing to the scope, and of
@@ -3663,6 +4008,7 @@ pub(crate) fn bind_child(
     child: &mut dyn Kernel,
     outer: &dyn Kernel,
 ) -> Result<(), crate::kernel::SharedCellError> {
+    bind_feeds(child, outer)?;
     let Some(o) = view(outer) else {
         return Ok(());
     };
