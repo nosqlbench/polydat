@@ -1,0 +1,68 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_writers.polydat — several kernels writing one stream the
+// scope owns (carried_folds.md §3.10.2, §3.11.2 to §3.11.5).
+//
+// Every kernel attached to a `shared` stream writes it: a fork of the
+// scope, a kernel bound under the scope (`bind_under`), a scope module
+// instantiated under it (`instantiate_under`), at any depth. Each has an
+// outbox of its own, which its appends go to. Nothing it appends is in
+// the stream until it publishes the outbox, and publishing has two
+// triggers:
+//
+// - `commit_write_throughs`, which publishes and applies the outbox at
+//   once, as one write through the scope's folds, and reports a
+//   refusal;
+// - the writer's drop, which publishes and computes nothing: the next
+//   read of the stream, by any kernel, applies it.
+//
+// Each contribution is applied exactly once, as one write. The order of
+// two writers' contributions is the order their publishes take the
+// stream's lock, which nothing fixes, so a fold over a stream that
+// several kernels write answers the same whatever the order only when
+// its step is commutative and associative, as a sum of integers is.
+// polydat does not check that.
+//
+// Three writers: a fork, a bound child, and a module under the child.
+// Each appends; nothing is in the stream yet.
+//
+//: fork a
+//: child b
+//: module c of b
+//: on a append xs [1]
+//: on b append xs [10, 20]
+//: on c append xs [100]
+//: expect total = 0
+//
+// `a` commits: its contribution is in the stream when the commit
+// returns. `c` is dropped without a commit: the next read applies it.
+//
+//: commit a
+//: expect total = 1
+//: drop c
+//: on a expect total = 101
+//: expect count = 2
+//
+// A commit with nothing appended since the last is no contribution.
+//
+//: commit a
+//: expect count = 2
+//
+// The scope ends the stream. A writer's commit after the end is
+// refused, naming the stream, and its drop after the end discards what
+// it held and counts it, which the scope reads as `stream_dropped`.
+//
+//: end xs
+//: commit b refused
+//: drop b
+//: expect total = 101
+//: expect dropped = 1
+
+input cycle: u64
+
+shared xs: stream(u64, keep: 4) := []
+
+total := fold(for x in xs, u64_add(_, _), 0)
+count := stream_count(xs)
+dropped := stream_dropped(xs)

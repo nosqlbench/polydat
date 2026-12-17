@@ -60,13 +60,20 @@ fn every_stream_example_answers_what_its_comments_state() {
         "streams_sliding.polydat",
         "streams_segments.polydat",
         "streams_windowed_rule.polydat",
+        "streams_shared.polydat",
+        "streams_writers.polydat",
+        "streams_fibers.polydat",
+        "streams_distributed.polydat",
     ] {
         assert!(examples.iter().any(|(n, _)| n == name), "{name} is missing");
     }
     for (name, source) in &examples {
         let steps = script(source);
         assert!(
-            steps.iter().any(|s| matches!(s, Step::Expect(..))),
+            steps.iter().any(|s| match s {
+                Step::On(_, inner) => matches!(**inner, Step::Expect(..)),
+                s => matches!(s, Step::Expect(..)),
+            }),
             "{name} states no value"
         );
         for engine in engines() {

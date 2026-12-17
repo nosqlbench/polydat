@@ -134,6 +134,18 @@ descendants are bound to the original. On the interpreter the fork also
 copies the current output buffers, so a scope-init constant materialized
 once is current in every fork.
 
+A stream follows the same rule ([carried_folds.md](carried_folds.md)
+§3.11.2, §5.3). An `extern` stream is an input, copied into the fork with
+its carries' state. A `shared` stream is a register of the scope: the fork
+holds the same stream cell, reads its one state live, and writes it as a
+writer, through an outbox of its own that starts empty, so nothing the
+original appended is delivered twice. Only the kernel that declares it, not
+a fork, ends it or closes its segments. An activation scope, a probe, a
+rendering fork and a fiber's starting kernel are all such forks: each reads
+the stream as the scope holds it, and a probe that appends nothing
+publishes nothing when it is dropped. Of a distributed stream (§3.12 there), a fork has an instance of
+its own, which starts empty and publishes to where the original's does.
+
 ## 4a. Threads
 
 `Kernel: Send + Sync`. A scope parent is shared across threads (a host

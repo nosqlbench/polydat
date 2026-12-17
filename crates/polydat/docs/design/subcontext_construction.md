@@ -336,11 +336,18 @@ No subsequent API changes the child's parent or cross-binding shape.
 iterations, and composed paths. Segment equality defines identity.
 
 A second live registration under the same name returns
-`ContractViolation::DuplicateChild`. `release_child(name)` removes only the
+`ContractViolation::DuplicateChild`. `release_child(name)` removes the
 registry entry; it does not invalidate an already returned child kernel. After
 release, the parent may spawn a replacement under that name. This explicit
 transition supports iteration re-traversal without weakening duplicate-spawn
 detection.
+
+The entry holds the child's kernel weakly. When the child is still alive,
+`release_child` publishes what it appended to the `shared` streams of the
+scopes around it and did not commit, as the child's drop would: a hand-off
+that runs no step, and a contribution to a stream that has ended is
+discarded and counted ([carried_folds.md](carried_folds.md) §3.10.2,
+§3.11.4). Its signature is unchanged, so it reports nothing.
 
 ### 4.2 Cross-generation sharing
 
@@ -357,8 +364,12 @@ values follow normal parent/child import and materialization rules.
 ## 5. Write-through after evaluation
 
 `ScopeKernel::commit_write_throughs` is called after the child has produced its
-values for a coordinate. It is a no-op when the module has no write-through
-bindings.
+values for a coordinate. It commits the child kernel
+(`Kernel::commit_write_throughs`) whether or not the module has write-through
+bindings: the bindings first, then the child's appends to the `shared`
+streams of the scopes around it ([carried_folds.md](carried_folds.md)
+§3.11.3), each outbox published and applied as one contribution, a refusal
+returned as `WriteThroughError::Stream`.
 
 For each binding it:
 

@@ -2,7 +2,7 @@
 type: guide
 title: Porting to 0.19.0
 timestamp: 2026-12-16
-description: "The 0.19.0 release notes as a host reads them, covering every change since 0.18.0: a list literal of values computed per cycle, the postfix index and slice of a list, a list's tail and last element, the any_of and all_of reducers, a zip over list wires and record members, stream inputs the host appends to with folds carried across appends, segments, sliding windows and the end of a stream, and a fold's function written as an expression; what stops compiling and its fix, the behavior that changes quietly, the new capabilities and the known issues."
+description: "The 0.19.0 release notes as a host reads them, covering every change since 0.18.0: a list literal of values computed per cycle, the postfix index and slice of a list, a list's tail and last element, the any_of and all_of reducers, a zip over list wires and record members, stream inputs the host appends to with folds carried across appends, segments, sliding windows and the end of a stream, shared and distributed streams that every fork and every kernel built under a scope reads and writes, and a fold's function written as an expression; what stops compiling and its fix, the behavior that changes quietly, the new capabilities and the known issues."
 tags: [release, host]
 ---
 
@@ -56,6 +56,11 @@ Nothing that compiled under 0.18.0 stops compiling.
 | A `fold`'s function argument, its `map:` or its `step:`, written as an expression with no hole that reads the comprehension's element names (`map: x * 2.0`, `map: to_f64(i)`), is the function of those names ([carried_folds.md](../design/carried_folds.md) §3.4.1, §3.8), where it was refused with ``its map `…` is a value, not a function``; passed to a module's function parameter (`mean_of(for x in xs, map: x)`) it is passed on as written to the fold that uses it. An element name read so is no name of the scope: `fold(for i in 0..4, f64_add(_, _), 0.0, map: to_f64(i))` made `i` a `u64` coordinate of the program, read nowhere, and makes none | a program that relied on the refusal, or a host that wrote the stray coordinate | nothing |
 | A `fold` takes the named arguments `split:`, `keep:`, `last:` and `unstep:` of a fold over a stream (Part 3); on a fold whose source reads no stream each is refused with ``its `split:`, `keep:`, `last:` and `unstep:` are a fold over a stream's, and its source reads no stream``, where a name the fold did not take was refused with ``unknown parameter`` | a tool that matched the old text | match the new text |
 | `WriteError` has the variant `Stream { stream, reason: StreamRefusal }`, a refused stream write or a host write to a slot a stream owns; `WriteError` is `#[non_exhaustive]`, so a match with a wildcard arm compiles as before | a host that names every variant | handle `Stream` |
+| `ScopeKernel::commit_write_throughs` commits its kernel whether or not the module has write-through bindings, where it returned at once for a module with none: a kernel's commit then publishes its appends to the `shared` streams of the scopes around it (Part 3), and for a kernel with no write-through and no such append it does nothing, as before | a host that relied on the early return | nothing |
+| `ScopeKernel::release_child` publishes what the released child appended to the `shared` streams of the scopes around it and did not commit, as the child's drop would (Part 3); it removed the registry entry alone. Its signature is unchanged | a host that releases a child that appended to a `shared` stream | nothing |
+| `SharedCellError` has the variant `StreamOwned { name }`: `attach_shared_cell` on a slot a stream owns is refused with it. `WriteThroughError` has the variant `Stream { stream, error }`, a contribution to a `shared` stream that a commit had refused or that failed when the commit applied it. `StreamRefusal` has `NotOwner`. Each enum is `#[non_exhaustive]` | a host that names every variant | handle the variants |
+| `Kernel::streams` lists, after the kernel's own streams, the `shared` input streams of the scopes around it that the kernel may append to, and `StreamInfo` has the fields `shared`, `contributions`, `failed` and `dropped` | a host that builds a `StreamInfo` or expects only the kernel's own streams | add the fields; filter by `shared` |
+| The standard library has seven modules more for distributed streams, `welford_of`, `welford_merge`, `kahan_of`, `kahan_merge`, `extremum_of`, `min_merge` and `max_merge` (`reducers.polydat`, Part 3). A program's module of one of these names is the one its calls reach, as before; a directory's file of one is recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
 | A refusal of a module's inlined body, and a label of a node the body places, name the body's names as the body writes them ([module_system.md](../design/module_system.md) §8): ``f_w(g: fn() -> Welford, …) := { m := g().nomem }`` was refused with ``` `__f_w_0_g().nomem` … `__f_w_0_g()` has members ``` and is refused with ``` `g().nomem` … `g()` has members ```, and a body's binding `t` read as `t.nomem`, as `t + 1.0` or as `hash(t)` was ``` `.f_0_t` ``` or ``` `__f_0_t` ``` and is `` `t` ``. A member read of a call of an unknown function, `nosuc(cycle).mean`, was refused with ``` `nosuc(cycle)` is a u64, not a record, so it has no member `mean` ``` and is refused as the unknown function, ``unknown function: 'nosuc'`` with ``Did you mean 'cos'?`` | a tool or a test that matched the old text | match the new text |
 | A type mismatch from a binding's or an extern's value names the binding or the extern alone, `'ls_u'`, where it named the passthrough the compiler reads it through beside it, `'ls_u' (__port_ls_u)`; a run-time failure of such a node, and a refusal of an unlabelled one, name no `__port_` function either | a tool or a test that matched the old text | match the new text |
 | The standard library has ten modules more, `any_of`, `all_of`, `any_step`, `all_step` and the six segmenting reducers of Part 3, `welford_segments` to `ewma_segments` (`reducers.polydat`), and the library has the nodes of Part 3. A program's module of one of these names is the one its calls reach, as before; a directory's `any_of.polydat` is now recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
@@ -144,6 +149,56 @@ Nothing that compiled under 0.18.0 stops compiling.
   which empties every stream. A failing step refuses the whole write,
   which writes nothing. A fork copies its kernel's streams. Issue #3's
   rule over a stream is `examples/streams_windowed_rule.polydat`.
+- **Shared streams across kernels** ([carried_folds.md](../design/carried_folds.md)
+  §3.10.2, §3.11, §3.13; [scope_model.md](../design/scope_model.md)
+  §6.3; the examples `examples/streams_shared.polydat`,
+  `streams_writers.polydat` and `streams_fibers.polydat`; the tests
+  `tests/shared_streams.rs`). `shared xs: stream(T, keep: N) := []` is a
+  stream that is a register of the scope that declares it: its kept
+  lists, count, ended flag and the state of every fold over it,
+  segments and cascades included, are one state, which every fork of the
+  scope and every kernel built under it (`bind_under`,
+  `instantiate_under`, `spawn`, at any depth) reads live through the
+  `shared` cells it is published to. The declaring kernel appends to it,
+  closes its segments and ends it directly. Every other kernel attached
+  to it appends through an outbox of its own: `commit_write_throughs`
+  publishes the outbox and applies it at once, as one write through the
+  scope's folds, returning a refusal as `WriteThroughError::Stream`, and
+  the kernel's drop publishes it running nothing, applied by the next
+  read or write of the stream by any kernel. Each contribution is
+  applied exactly once and atomically, a failing one not at all
+  (`StreamInfo::failed`), in an order nothing fixes, so a fold over a
+  stream several kernels write answers the same whatever the order only
+  when it is commutative and associative, which polydat does not check.
+  After the declaring kernel's `end_stream`, a commit's contribution is
+  refused and a drop's discarded and counted, read as
+  `stream_dropped(xs)` and `StreamInfo::dropped`. A writer's append
+  takes no lock and no shared atomic; a clean read of a fold over a
+  shared stream costs what a read of a `shared` register costs. A drop
+  during a panic's unwinding publishes too.
+- **Distributed streams** ([carried_folds.md](../design/carried_folds.md)
+  §3.12; the example `examples/streams_distributed.polydat`; the tests
+  `tests/distributed_streams.rs`). `shared xs: stream(f64, distributed:
+  true) := []` is a `shared` stream whose every fork and every kernel
+  built under the scope, at any depth, has an instance of its own: an
+  append folds into it at once, on that kernel alone, and its commit or
+  drop sends the accumulation since the last to the kernel above it,
+  which combines it at its own commit, or to the scope. Its folds are
+  written as a lift (`map:`), a combine (the step) and an identity
+  (`init`): `fold(for x in xs, f64_add(_, _), 0.0)`, `fold(for x in xs,
+  welford_merge, welford_init(), map: welford_of(x))`. A kernel whose
+  program reads a fold's value by name (`extern total: f64`) reads its
+  own subtree's. The library gains `welford_of`, `welford_merge`,
+  `kahan_of`, `kahan_merge`, `extremum_of`, `min_merge` and `max_merge`
+  (`reducers.polydat`). Refused: a step that does not combine two
+  accumulators, `last:`, `unstep:`, `split:`, `keep:` on a fold over it
+  or on the stream, a zip with another stream, and `distributed: true`
+  on a stream that is not `shared`. A median or a quantile does not
+  distribute; a float combine's last bits depend on the order.
+- **A map written as an expression may answer a record**: `map:
+  welford_of(x)`, for a step that takes the record, is the function the
+  hole form `map: welford_of(_)` is, where it was refused with
+  ``probe produced no output``.
 - **A fold's function as an expression** (Part 2): `map: s.rate`,
   `map: x * scale`, `step: acc + x`, `split: x < 0.5`, the function of
   the element names it reads, other names of the scope taken as filled
@@ -205,12 +260,20 @@ Nothing that compiled under 0.18.0 stops compiling.
 
 ## Part 4: known issues
 
-- **Streams across kernels are not built yet.** A `shared` stream, its
-  writers and outboxes, and `distributed: true` (carried_folds.md §3.10.2
-  to §3.13) are refused: `distributed: true` with ``a stream shared over
-  the scopes built under it … is not built yet``. A `for` body or a scope
-  module reads its parent's stream as the list it keeps, and a fold
-  there over the stream is refused (Part 3).
+- **A fold over a distributed stream takes no `split:`** (carried_folds.md
+  §14), and a kernel combines what the kernels under it sent at its own
+  commit, so its view lags their commits until then. A `for` body or a
+  scope module reads its parent's stream as the list it keeps, and a
+  fold there over the stream is refused (Part 3).
+- **A kernel built under a scope writes the scope's `shared` stream by
+  appending alone.** A binding of it named as the stream, whose
+  segments' products would be its contribution (carried_folds.md
+  §3.11.1), is not built; the kernel cannot read `stream_count` of the
+  scope's stream, and reads its kept list as an `extern` of the list's
+  type.
+- **A contribution a read applies and that fails is counted, not
+  raised** (`StreamInfo::failed`); the commit that applies one returns
+  it.
 - **A stream's write copies its kept lists.** Each append puts every
   kept list it reached as a new list value, `O(keep)` per append, on
   every engine; a per-element transition runs its fold's body through

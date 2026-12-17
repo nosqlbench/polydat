@@ -372,6 +372,13 @@ pub struct DeclaredWires {
     pub traversal_bodies: Vec<ScopeWires>,
 }
 
+/// Whether `b` declares a `shared` stream, `shared x: stream(T, …) := []`.
+fn is_shared_stream(b: &crate::dsl::ast::Binding) -> bool {
+    b.modifier.is_shared()
+        && matches!(&b.type_annotation, Some(crate::dsl::ast::TypeExpr::Named(t))
+            if polydat_grammar::StreamType::parse(t).is_some())
+}
+
 /// Read [`DeclaredWires`] from a parsed program.
 ///
 /// A traversal body's element names come from its source: a
@@ -389,6 +396,11 @@ pub fn declared_wires(file: &PolydatFile) -> DeclaredWires {
     let records = super::records::scope_records(file, &scopes);
     for stmt in &file.statements {
         match stmt {
+            // A `shared` stream is an input the host appends to, as an
+            // extern stream is (carried_folds.md §3.11.1).
+            Statement::Binding(b) if is_shared_stream(b) => {
+                out.inputs.extend(b.targets.iter().cloned());
+            }
             Statement::Binding(b) => {
                 for t in &b.targets {
                     out.root.push_target(t, &records[0]);

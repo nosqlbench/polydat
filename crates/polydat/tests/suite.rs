@@ -69,6 +69,8 @@ mod cursor_tiers;
 mod declared_value_readers;
 #[path = "declared_wires.rs"]
 mod declared_wires;
+#[path = "distributed_streams.rs"]
+mod distributed_streams;
 #[path = "doc_examples_test.rs"]
 mod doc_examples_test;
 #[path = "embedding_errors.rs"]
@@ -211,6 +213,8 @@ mod scope_source_orders;
 mod scope_trees;
 #[path = "scoped_expr.rs"]
 mod scoped_expr;
+#[path = "shared_streams.rs"]
+mod shared_streams;
 #[path = "shared_tiers.rs"]
 mod shared_tiers;
 #[path = "shipped_examples.rs"]

@@ -507,6 +507,8 @@ const STREAM_HEAD: &str = "extern st_xs: stream(f64, keep: 16)\n\
     extern st_ts: stream(u64, keep: 16)\n\
     type StSample := {a: f64, b: u64}\n\
     extern st_rec: stream(StSample, keep: 16)\n\
+    shared st_sh: stream(f64, keep: 8) := []\n\
+    shared st_dx: stream(f64, distributed: true) := []\n\
     st_all := st_xs\n";
 
 /// The stream forms (carried_folds.md §3), each after [`STREAM_HEAD`].
@@ -563,6 +565,36 @@ const STREAMS: &[Form] = &[
         "a stream of records, split on one member, accumulating another",
         "st_rs := fold(for r in st_rec, welford_step, welford_init(), map: r.a, \
          split: r.b != prev.b, keep: 4)\nst_rsm := st_rs.mean\n",
+    ),
+    form(
+        "a shared stream the scope owns, folded, counted and ended",
+        "st_hs := fold(for x in st_sh, f64_add(_, _), 0.0)\n\
+         st_hn := stream_count(st_sh) + (@X@)\nst_he := stream_ended(st_sh)\n\
+         st_hd := stream_dropped(st_sh)\nst_hk := st_sh\n",
+    ),
+    form(
+        "segments and a cascade over a shared stream",
+        "st_hb := fold(for x in st_sh, f64_add(_, _), 0.0, split: n == 2, keep: 4)\n\
+         st_hq := fold(for b in st_hb, welford_step, welford_init(), split: n == 2, keep: 4)\n\
+         st_hqm := st_hq.mean\nst_ho := stream_open(st_hb)\n",
+    ),
+    form(
+        "a Welford of a shared stream, its map in the short form",
+        "st_hw := fold(for x in st_sh, welford_step, welford_init(), map: x * 2.0)\n\
+         st_hwn := st_hw.n + (@X@)\n",
+    ),
+    form(
+        "a distributed stream's sum and Welford, combined across kernels",
+        "st_ds := fold(for x in st_dx, f64_add(_, _), 0.0)\n\
+         st_dw := fold(for x in st_dx, welford_merge, welford_init(), map: welford_of(x))\n\
+         st_dwm := st_dw.mean + (@X@) as f64\nst_dn := stream_count(st_dx)\n",
+    ),
+    form(
+        "a distributed stream's Kahan sum and extrema, by the library's merges",
+        "st_dk := fold(for x in st_dx, kahan_merge, kahan(0.0, 0.0), map: kahan_of(_))\n\
+         st_dlo := fold(for x in st_dx, min_merge, extremum(0, 0.0), map: extremum_of(_))\n\
+         st_dhi := fold(for x in st_dx, max_merge, extremum(0, 0.0), map: extremum_of(_))\n\
+         st_dr := st_dhi.m - st_dlo.m + st_dk.sum\n",
     ),
     inlined(
         "the short form of a map on a fold over a range",
@@ -777,6 +809,26 @@ const OPERANDS: &[(&str, &str)] = &[
 /// builds without it, with a part of the sentence it must be refused
 /// with.
 const REFUSALS: &[(&str, &str)] = &[
+    (
+        "shared rf_s: stream(f64) := [1.0]\n",
+        "a `shared` stream starts as `[]`",
+    ),
+    (
+        "extern rf_s: stream(f64, distributed: true)\n",
+        "`distributed: true` is a `shared` stream's",
+    ),
+    (
+        "shared rf_s: stream(f64, distributed: true) := []\nrf_w := fold(for x in rf_s, welford_step, welford_init())\n",
+        "whose folds combine accumulators",
+    ),
+    (
+        "shared rf_s: stream(f64, distributed: true) := []\nrf_w := fold(for x in rf_s, f64_add(_, _), 0.0, last: 2)\n",
+        "so `last:`, a window of the last elements, has no elements to act on",
+    ),
+    (
+        "shared rf_s: stream(f64) := []\nextern rf_t: stream(f64)\nrf_z := fold(for (x, y) in (rf_s, rf_t), f64_add(_, _), 0.0, map: x)\n",
+        "which is no `shared` stream",
+    ),
     (
         "rf_a := f64_add(1.0, _) * 2.0\n",
         "`f64_add(1.0, _)` has a hole `_`, so it is a function, and only a function-typed module parameter takes one",
@@ -1197,6 +1249,54 @@ fn append_streams(k: &mut dyn Kernel, cycle: u64) -> Result<(), String> {
             ),
         ])
         .map_err(|e| e.to_string())?;
+    }
+    // The shared stream: the scope appends, a fork appends and commits,
+    // and another fork appends and is dropped, which the next read
+    // applies (carried_folds.md §3.11).
+    if has(k, "st_sh") {
+        let f64s = |v: Vec<f64>| Value::VecF64(SliceArc::from_vec(v));
+        k.append("st_sh", f64s(vec![cycle as f64 + 0.5]))
+            .map_err(|e| e.to_string())?;
+        let mut writer = k.fork();
+        writer
+            .append("st_sh", f64s(vec![cycle as f64 * 2.0]))
+            .map_err(|e| e.to_string())?;
+        writer.commit_write_throughs().map_err(|e| e.to_string())?;
+        let mut dropped = k.fork();
+        dropped
+            .append("st_sh", f64s(vec![0.125, cycle as f64]))
+            .map_err(|e| e.to_string())?;
+        drop(dropped);
+        if cycle == CYCLES - 1 {
+            k.end_stream("st_sh").map_err(|e| e.to_string())?;
+            let mut late = k.fork();
+            late.append("st_sh", f64s(vec![1.0]))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    // The distributed stream: the scope appends, a fork appends and
+    // commits, a kernel built under the scope appends and is dropped
+    // (carried_folds.md §3.12).
+    if has(k, "st_dx") {
+        let f64s = |v: Vec<f64>| Value::VecF64(SliceArc::from_vec(v));
+        k.append("st_dx", f64s(vec![cycle as f64 * 0.5]))
+            .map_err(|e| e.to_string())?;
+        let mut fork = k.fork();
+        fork.append("st_dx", f64s(vec![1.25, cycle as f64]))
+            .map_err(|e| e.to_string())?;
+        fork.commit_write_throughs().map_err(|e| e.to_string())?;
+        let program = polydat::dsl::compile(
+            "input cycle: u64\n",
+            &polydat::dsl::CompileOptions::default().engine(k.engine()),
+        )
+        .map_err(|e| e.to_string())?
+        .into_program();
+        let mut child =
+            polydat::kernel::bind_under(&*k, program, &[]).map_err(|e| e.to_string())?;
+        child
+            .append("st_dx", f64s(vec![2.0 + cycle as f64]))
+            .map_err(|e| e.to_string())?;
+        drop(child);
     }
     if has(k, "st_rec") {
         k.append_columns(

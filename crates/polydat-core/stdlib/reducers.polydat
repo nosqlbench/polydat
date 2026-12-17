@@ -287,6 +287,90 @@ count_unstep(n: u64, x: f64) -> (n: u64) := {
     n := if(has_value(x) && n > 0, n - 1, n)
 }
 
+// The accumulators of a distributed stream (carried_folds.md §3.12):
+// each fold over one is written in the monoid form, a lift of one
+// sample to the accumulator (`map:`), a combine of two accumulators
+// (the step) and the accumulator of no sample (`init`), which the
+// combine leaves the other accumulator as it is beside. Every kernel
+// built under the stream's scope folds its own samples so, and the
+// scope combines what each sends it. A combine of floats rounds, so
+// the last bits of a combined float depend on the order in which the
+// accumulators met, which no distributed stream fixes.
+
+// The Welford accumulator of one sample `x`; of no sample for `None`.
+//
+// Example:
+//   m := welford_of(x: 2.0).mean
+welford_of(x: f64) -> (w: Welford) := {
+    v := default_or(x, 0.0)
+    n := if(has_value(x), 1, 0)
+    w := welford(n, if(has_value(x), v, 0.0), 0.0)
+}
+
+// Two Welford accumulators combined into the accumulator of both sets
+// of samples (Chan, Golub and LeVeque, 1979). The accumulator of no
+// sample leaves the other as it is.
+//
+// Example:
+//   m := welford_merge(a: welford(n: 1, mean: 2.0, m2: 0.0), b: welford(n: 1, mean: 4.0, m2: 0.0)).mean
+welford_merge(a: Welford, b: Welford) -> (w: Welford) := {
+    n := a.n + b.n
+    d := b.mean - a.mean
+    nf := if(n > 0, n as f64, 1.0)
+    mean := a.mean + d * (b.n as f64) / nf
+    m2 := a.m2 + b.m2 + d * d * (a.n as f64) * (b.n as f64) / nf
+    w := welford(n, if(a.n == 0, b.mean, if(b.n == 0, a.mean, mean)),
+                 if(a.n == 0, b.m2, if(b.n == 0, a.m2, m2)))
+}
+
+// The compensated sum of one sample `x`; of no sample for `None`.
+//
+// Example:
+//   s := kahan_of(x: 2.5).sum
+kahan_of(x: f64) -> (k: KahanSum) := {
+    k := kahan(default_or(x, 0.0), 0.0)
+}
+
+// Two compensated sums combined: the second's sum, then its lost
+// low-order part, into the first. The sum of no sample leaves the other
+// as it is.
+//
+// Example:
+//   s := kahan_merge(a: kahan(sum: 1.0, c: 0.0), b: kahan(sum: 0.5, c: 0.0)).sum
+kahan_merge(a: KahanSum, b: KahanSum) -> (k: KahanSum) := {
+    both := kahan_step(kahan_step(a, b.sum), 0.0 - b.c)
+    a_none := a.sum == 0.0 && a.c == 0.0
+    b_none := b.sum == 0.0 && b.c == 0.0
+    k := kahan(if(a_none, b.sum, if(b_none, a.sum, both.sum)),
+               if(a_none, b.c, if(b_none, a.c, both.c)))
+}
+
+// The running extremum of one sample `x`; of no sample for `None`.
+//
+// Example:
+//   m := extremum_of(x: 2.0).m
+extremum_of(x: f64) -> (e: Extremum) := {
+    e := extremum(if(has_value(x), 1, 0), default_or(x, 0.0))
+}
+
+// Two running minima combined into the minimum of both sets of samples.
+// The extremum of no sample leaves the other as it is.
+//
+// Example:
+//   m := min_merge(a: extremum(n: 1, m: 2.0), b: extremum(n: 1, m: 1.0)).m
+min_merge(a: Extremum, b: Extremum) -> (e: Extremum) := {
+    e := extremum(a.n + b.n, if(a.n == 0, b.m, if(b.n == 0, a.m, min(a.m, b.m))))
+}
+
+// Two running maxima combined into the maximum of both sets of samples.
+// The extremum of no sample leaves the other as it is.
+//
+// Example:
+//   m := max_merge(a: extremum(n: 1, m: 2.0), b: extremum(n: 1, m: 3.0)).m
+max_merge(a: Extremum, b: Extremum) -> (e: Extremum) := {
+    e := extremum(a.n + b.n, if(a.n == 0, b.m, if(b.n == 0, a.m, max(a.m, b.m))))
+}
+
 // The segments of a stream (carried_folds.md §3.4, §3.6.1): the stream
 // of the Welford accumulators of the samples the map answers over each
 // segment of the comprehension, a clause over a stream. The split, a

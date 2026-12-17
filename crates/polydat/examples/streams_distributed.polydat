@@ -1,0 +1,82 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_distributed.polydat — a stream every kernel under the scope
+// folds itself, sending the scope its accumulators (carried_folds.md
+// §3.12).
+//
+// `shared xs: stream(T, distributed: true) := []` is a `shared` stream
+// whose elements no kernel holds together. Every kernel built under the
+// scope, at any depth and on any construction path, has its own
+// instance of the stream and of every fold over it: what it appends is
+// folded there, at once, on its own kernel. At its commit, and at its
+// drop, it sends what it accumulated since the last time, its
+// accumulators, to the kernel it was built under, or to the scope for a
+// kernel built under the scope or a fork of it. The kernel it reaches
+// combines them into its own at its next commit, and a drop forwards
+// what waited, unopened.
+//
+// So each fold over the stream is written in the monoid form: `map:`
+// lifts one element to an accumulator, the step combines two
+// accumulators, and `init` is the accumulator of no element, which the
+// combine leaves the other as it is beside. `f64_add` with `0.0` is one;
+// `welford_of` with `welford_merge` and `welford_init()` another; the
+// standard library's `kahan_of`/`kahan_merge` and
+// `extremum_of`/`min_merge`/`max_merge` the others. The build refuses a
+// step that does not combine two accumulators, a window (`last:`), and
+// a segment (`split:`). A median or a quantile does not combine, so it
+// does not distribute; and the last bits of a float combined in an
+// order the commits decide are that order's.
+//
+// Three levels: the scope, a kernel `c` built under it, and a kernel
+// `g` under `c`. Each reads its own instance's total, its subtree's.
+//
+//: child c with extern total: f64; seen := total
+//: child g of c with extern total: f64; seen := total
+//: append xs [1.0]
+//: on c append xs [2.0, 3.0]
+//: on g append xs [4.0]
+//: on g expect seen = 4.0
+//: on c expect seen = 5.0
+//: expect total = 1.0
+//
+// `g` commits: its accumulation reaches `c`, which combines it at its
+// own commit and sends the scope its subtree's.
+//
+//: commit g
+//: expect total = 1.0
+//: commit c
+//: on c expect seen = 9.0
+//: expect total = 10.0
+//: expect count = 4
+//: expect mean = 2.5
+//
+// A kernel dropped without a commit sends what it held; the scope's
+// next read combines it.
+//
+//: module m
+//: on m append xs [6.0, 4.0]
+//: drop m
+//: expect total = 20.0
+//: expect count = 6
+//
+// The scope ends the stream at its exit; a contribution after it is
+// counted, not combined.
+//
+//: end xs
+//: on g append xs [100.0]
+//: commit g
+//: drop c
+//: drop g
+//: expect total = 20.0
+//: expect late = 1
+
+input cycle: u64
+
+shared xs: stream(f64, distributed: true) := []
+
+total := fold(for x in xs, f64_add(_, _), 0.0)
+w := fold(for x in xs, welford_merge, welford_init(), map: welford_of(x))
+mean := w.mean
+count := stream_count(xs)
+late := stream_dropped(xs)

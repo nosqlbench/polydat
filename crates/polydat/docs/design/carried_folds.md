@@ -16,9 +16,12 @@ four engines. Their normative statement is polydat_grammar.md §12.1 and
 comprehension_forms.md §9.5.5 and §9.5.6, and the examples
 `examples/streams_*.polydat` are each a lesson with the host's script,
 whose stated values `tests/stream_examples.rs` checks. Streams across
-kernels (§3.11 to §3.13: `shared` streams, writers and outboxes,
-distributed streams) are a design, not built yet; their syntax is
-refused. The examples in this document are written in `text` fences;
+kernels are built too: `shared` streams, their writers, outboxes and
+publish, and the owner's end (§3.10.2, §3.11), on the same four
+engines, held by `tests/shared_streams.rs` and the examples
+`streams_shared`, `streams_writers` and `streams_fibers`, and so are
+distributed streams (§3.12, `tests/distributed_streams.rs`, the example
+`streams_distributed`). The examples in this document are written in `text` fences;
 the compiled ones are in the documents above. §14 lists where the build
 departs from this design.
 
@@ -1119,7 +1122,7 @@ ends `s` and by every reset.
 #### 3.10.2 The end of a scope
 
 polydat's kernel lifecycle is the following set of operations, read
-from the code. This design adds no hook to it.
+from the code. This design adds no lifecycle method to it.
 
 - **Construction:** `kernel::bind_under`,
   `ScopeModule::instantiate_under` and `ScopeKernel::spawn`. All three
@@ -1132,7 +1135,7 @@ from the code. This design adds no hook to it.
   `synthesis.rs`.
 - **`fork`:** the engine's `Clone`, with cells shared.
 - **`Kernel::init`, `reset_inputs` and `reset_to_program`.**
-- **`Drop`:** no kernel has a `Drop` impl today.
+- **`Drop`.**
 
 **The downstream host, nmbrs** (`nmbrs-runtime/src/scope_kernel.rs`,
 `executor.rs`, `synthesis.rs`):
@@ -1153,19 +1156,23 @@ be dropped is only readable if the host reads it first, so a drop
 flushes nothing of a kernel's own streams.
 
 **A kernel's contributions to a `shared` stream** (§3.11) leave it
-through **one internal operation, `publish`**:
+through **one internal operation, the publish of its outbox**
+(`Outbox::publish`, `kernel/stream.rs`):
 
-- `publish` hands the kernel's outbox to the stream's cell, under the
-  cell's lock.
-- It runs no program code, and fails only when the stream has ended.
+- The publish hands the outbox to the stream's cell, under the cell's
+  lock.
+- It runs no program code, and is refused only when the stream has
+  ended.
 - It has two triggers:
   1. **`commit_write_throughs`**, after what it does today. This is the
-     normal flush, which reports its error.
-  2. **A `Drop` impl on the kernel's stream state**, which calls it
-     once. This is the guarantee that nothing already accumulated is
-     lost.
-- **`release_child`**, where a host uses it, calls it too. Its signature
-  is unchanged.
+     normal flush, which reports its refusal
+     (`WriteThroughError::Stream`).
+  2. **The `Drop` of the outbox**, which the kernel's stream state
+     holds, so it runs once when the kernel is dropped. This is the
+     guarantee that nothing already appended is lost.
+- **`release_child`**, where a host uses it, publishes the released
+  child's outboxes as its drop would. Its signature is unchanged, so a
+  contribution after the end is counted there, not reported.
 
 ### 3.11 Shared streams: one state in the cell, every kernel a writer
 
@@ -1176,59 +1183,91 @@ shared samples: stream(Sample, keep: 600) := []     // in the owning scope
 ```
 
 - `shared` is the form that gives descendants write access
-  (composition_substrate.md S5.r). `[]` is the empty history.
-- A kernel that does not declare the name writes it:
-  - by host appends (`k.append("samples", …)`), resolved to the
-    attached cell;
-  - by a binding named as it (`samples := fold(…, split: …)`), the
-    shared write-through rewrite applied to a stream.
+  (composition_substrate.md S5.r). `[]` is the empty history, and the
+  only start a `shared` stream takes; any other is refused at build.
+- It is a top-level declaration of a root program or of a scope module,
+  as an extern stream is (§5.4).
+- A kernel that does not declare the name writes it by host appends
+  (`k.append("samples", …)`), which resolve to the stream of the
+  nearest scope around it that declares the name: its count's cell,
+  among the cells in the kernel's scope, leads to the stream's cell.
+  A kernel whose program declares a stream of the same name writes its
+  own, and the scope's is neither bound into it nor carried past it.
 - A plain `extern … : stream(…)` is a kernel's own input, not shared.
+- A fold over a `shared` stream reads `shared` streams alone: a zip of
+  one with a stream of the kernel's own is refused, since the fold's
+  state is the scope's.
+- `stream_dropped(s) -> u64` is an intrinsic of a `shared` input
+  stream, beside `stream_count`: how many contributions a writer's drop
+  published after the end, and were discarded (§3.11.4). On any other
+  stream it is refused.
 
 #### 3.11.2 A fork treats a stream as it treats every other input
 
 A **`shared` stream is a register the scope owns.** Its whole state is
-in its cell:
+in its cell, the `StreamCell` (`kernel/stream.rs`):
 
 - the kept history, the carries, the products and the count;
-- the ended flag, and a `dropped` count (§3.11.4).
+- the ended flag, and a `dropped` count (§3.11.4);
+- the inbox of published contributions not yet applied.
 
-Every fork and every descendant attached to the cell reads that one
-state, live, through the existing revision check. No kernel holds a
-private copy, so which kernel observes first does not matter.
+Every slot the stream owns, and every slot of a carry over it and of a
+product stream such a carry makes, is a `shared` register, whose cell
+the stream cell publishes after each write it applies. Every fork and
+every descendant attached to those cells reads the one state, live,
+through the revision check every engine makes for a `shared` register
+(cross_fiber_invalidation.md §5, §5a). No kernel holds a private copy,
+so which kernel observes first does not matter.
 
+- **The kernel that declares the stream** writes the cell directly: an
+  append, a close and an end are one write of the cell's state, under
+  its lock, applied at once and refused at once.
 - **A fork that writes it** gets its own **empty** outbox, so nothing is
   delivered twice.
 - **A non-shared (`extern`) stream** is copied by value at the fork,
   as any input is. A fiber's starting kernel then has its own local
   stream.
+- **A kernel created from the program** (`create_kernel`, a child bound
+  from it, `reset_to_program`) is a new scope: its `shared` cells are
+  its own, and so is its stream cell, empty.
 
 **Every kernel attached to the cell is a writer:** a fork, a
-`bind_under` or `instantiate_under` child, a spawned child. Each has a
-private outbox. There is no writer registry, no writer count, and no
-release order.
+`bind_under` or `instantiate_under` child, a spawned child, at any
+depth. Each has a private outbox, made at its first append. There is
+no writer registry, no writer count, and no release order. A writer's
+append touches its own outbox alone: no lock and no atomic on a line
+another kernel holds.
 
 #### 3.11.3 Where a contribution is applied, exactly once
 
-1. **`publish` moves a writer's outbox onto the cell's inbox**, under
-   the cell's lock, and bumps the revision (Release) and the intent bit.
-   It runs no code.
+1. **The publish moves a writer's outbox onto the cell's inbox**, under
+   the cell's lock, and sets the cell's pending flag. It runs no code.
+   A drop's publish also moves the revision and the intent bit of every
+   slot cell of the stream (`SharedCell::touch`), so every reader's next
+   check sees them moved.
 2. **The inbox is applied to the cell's state, in inbox order, by the
    first of these to take the lock:**
    - the publishing writer's `commit_write_throughs`, right after its
      publish;
-   - any kernel's cell check that sees the revision moved and the inbox
-     non-empty (`cells_dirty`/`refresh_cells` on the compiled engines,
-     `check_cell_clean` on the interpreter).
+   - the declaring kernel's next write, which applies the inbox before
+     its own;
+   - any kernel's read of a slot cell of the stream that finds the
+     pending flag set (`SharedCell::settle`): on the compiled engines
+     the refresh a moved revision makes (`refresh_cells`), on the
+     interpreter the read of a cell-bound input (`read_input`), each
+     before the cell's value is taken.
 
    Each contribution runs once, as **one write through the owning
-   scope's cascade**, on the applying kernel's engine. The definitions
-   are behind the cell's `Arc`, and the cell holds the body kernels it
-   needs, so any kernel can apply it.
+   scope's cascade**, on the engine of the kernel that made the cell.
+   The definitions are behind the cell's `Arc`, the cell holds the body
+   kernels its carries run in, and the constants its carries read were
+   given it by the declaring kernel, so any kernel can apply it.
 3. **The lock makes it exactly once.** The inbox is drained under it,
    and the state is updated under it.
 4. **Per-cycle reads cost what a `shared` cell read costs today:** the
-   revision check (an atomic load). The lock is taken only when the
-   revision has moved.
+   revision check (an atomic load), and on a read of a cell's value one
+   more load, of whether the cell is a stream's slot with a contribution
+   pending. The lock is taken only when the flag is set.
 
 **Why not apply at publish:** a publish must run no code, because the
 drop path cannot report a failure and must not run steps during an
@@ -1239,24 +1278,35 @@ its contribution in the state when the commit returns, with the error
 if it fails.
 
 **A contribution whose cascade fails** is not applied, and the state is
-as before it. The failure is returned by the commit that applied it, or
-raised by the read whose check applied it, naming the stream and its
-writer. The contributions after it are applied.
+as before it. The failure is returned by the commit that applied it,
+as `WriteThroughError::Stream` naming the stream; a read that applied it
+has no error to return, so it is counted (`StreamInfo::failed`). The
+contributions after it are applied. `StreamInfo::contributions` counts
+the contributions applied.
 
 **Order across writers is indeterminate by design. Each contribution
 is applied exactly once and atomically.** A fold over a multi-writer
 stream must be commutative and associative for its result to be
-independent of that order. polydat does not check this.
+independent of that order. polydat does not check this. A float sum's
+last bits depend on the order (§3.12).
 
 #### 3.11.4 A stream ends when its owner ends it
 
-- `end_stream` on the owning scope ends it, through the cell. There is
-  no "ends when no writers remain".
+- `end_stream` on the kernel that declares the stream ends it, through
+  the cell, after applying the inbox. There is no "ends when no writers
+  remain". A fork or a kernel built under the scope is refused
+  (`StreamRefusal::NotOwner`), and so is its `close_segment` of a
+  product stream of the scope.
 - **After the end, a publish from `commit_write_throughs`** is refused:
-  `WriteThroughError::StreamEnded`, returned by the commit.
-- **After the end, a publish from a drop** is discarded, and counted in
-  the cell's `dropped` count, which the owner reads as
-  `stream_dropped(s) -> u64`, an owned slot like the count.
+  `WriteThroughError::Stream` holding `WriteError::Stream` with
+  `StreamRefusal::Ended`, returned by the commit. The outbox keeps what
+  it held, and its drop discards and counts it.
+- **After the end, a publish from a drop** (or a `release_child`) is
+  discarded, and counted in the cell's `dropped` count, which the owner
+  reads as `stream_dropped(s) -> u64`, an owned slot like the count,
+  and the host as `StreamInfo::dropped`.
+- `reset_inputs` leaves a `shared` stream as it is, as it leaves every
+  slot bound to a cell: the register is the scope's.
 
 #### 3.11.5 One flush, two triggers; a drop never computes
 
@@ -1264,61 +1314,100 @@ The outbox always holds work already computed:
 
 - **For a distributed stream** (§3.12): the combined accumulation
   since the last publish.
-- **For a segmented writer:** the products of segments it closed.
-- **For raw appends:** the elements.
+- **For raw appends:** the elements, as they were appended.
 
 A publish appends the outbox as it is, and closes nothing.
 
 **At a drop:**
 
-- The open segment of a segmented writer is appended as a final
-  product. Its accumulator is already computed, so this is a copy, not
-  a step.
+- The outbox is published as it is. A segmented writer (a binding of a
+  kernel built under the scope named as the scope's stream, whose
+  products would be its contribution) is not built (§14), so no open
+  segment is closed at a drop.
 - **What is left undone** is anything needing a step in the dropped
-  kernel: a cascade inside it over that final product (a carry over
-  its own product stream). Its own `extern` streams are not ended. The
-  docs say so: a drop delivers what the kernel had computed; it
-  computes nothing.
+  kernel: its own `extern` streams are not ended, and nothing is folded.
+  A drop delivers what the kernel had appended; it computes nothing.
+  The contribution is applied by whichever kernel next reads the
+  stream or writes it.
 - **Ordinary scalar write-throughs** still need a commit, as today.
   They are pulls of `__write_X`, which evaluate and can fail, and a drop
   has nowhere to report a failure. That is the asymmetry, and the
   reason for it.
 - **During a panic's unwinding**, a drop still publishes. The publish
-  runs no program code: it takes a lock, moves a `Vec`, does an atomic
-  add and a `fetch_or`. A poisoned lock is ignored (the publish is
-  skipped, and the contribution is lost and not counted). That is the
-  one case where an unwinding drop delivers nothing.
+  runs no program code: it takes the cell's lock, moves a `Vec`, sets a
+  flag, and moves each slot cell's revision and intent bit. A lock a
+  panicking holder poisoned is recovered, since no holder leaves the
+  state half-written (a write runs on a copy and restores it on a
+  failure), so an unwinding drop delivers what the kernel appended.
 
 ### 3.12 Distributed streams
 
-The surface and the monoid form are as designed:
+```text
+shared xs: stream(f64, distributed: true) := []
+total := fold(for x in xs, f64_add(_, _), 0.0)
+w     := fold(for x in xs, welford_merge, welford_init(), map: welford_of(x))
+```
 
-- `shared foo: stream(f64, distributed: true) := []`;
-- each folded in lift / combine / identity form;
-- new stdlib functions `welford_of`, `welford_merge`, `kahan_of`,
-  `kahan_merge`, `extremum_of`, `min_merge` and `max_merge`.
+A distributed stream is a `shared` stream (§3.11) whose elements no
+kernel holds together. Every kernel built under the scope, at any
+depth and on any construction path (`bind_under`, `instantiate_under`,
+`spawn`), gets its own **instance** of the stream and of every fold
+over it when it is bound (`wire_child_under`, `stream::bind_child`):
 
-**How an instance works:**
+- **An append** folds the elements into the instance at once, on the
+  kernel's own engine and in its own state: no lock, nothing shared.
+- **The instance's outbox** is the accumulation since its last publish,
+  per fold one accumulator, and the count of elements in it.
+- **A commit** combines into the instance what the kernels built under
+  it sent, then publishes the outbox to the kernel it was built under,
+  or to the scope for a kernel built under the scope or under a fork of
+  it, and when it reached the scope applies it at once.
+- **A drop** publishes the outbox as it is and forwards, unopened, what
+  waited for its next commit: moves under locks, no step. A
+  publication to a kernel that has been dropped goes on to the kernel
+  above it. Nothing accumulated is lost, and nothing is combined twice.
+- **The scope** combines each contribution into its folds under its
+  cell's lock, as one write, exactly once, in an order nothing fixes;
+  `stream_count(xs)` counts the elements of every contribution. The
+  scope's own appends are lifted and combined at once.
+- **A fork of the scope** writes through an instance of its own, which
+  publishes to the scope; its view of every fold is the scope's.
+- **A kernel's view.** A kernel built under the scope whose program has
+  an input named as a fold's value (`extern total: f64`, `seen :=
+  total`) reads its own instance's value there, its subtree's so far:
+  the binder binds that input to the instance's cell rather than to the
+  scope's output. A fork of such a kernel has an instance of its own and
+  reads the view of the kernel it was forked from.
+- **A sub-kernel opts out by declaring its own `xs`:** it and the
+  kernels under it write that one.
 
-- Every kernel attached to the cell has a **local instance**: its own
-  accumulator, accumulating its own appends and its children's
-  contributions, and an **outbox**, the combination since its last
-  publish.
-- The local instance holds no element, only accumulators.
-- **A fork** starts with an empty outbox and a local instance at
-  `init`. The fork's own view of the total is the cell's.
-- **Reading the total.** In the owning scope, `total` reads the cell's
-  state. In a writer, `total` reads its own local instance, its subtree
-  so far, and `stream_total`-style reads of the cell are `total` in the
-  owner.
-- **Refused at build:**
-  - a step that is not a combine of two accumulators (so `ewma_step`);
-  - `last:` or `unstep:` on a distributed fold;
-  - a split that reads `prev` or `first`.
-- **Documented as not distributing:** median, quantiles, `ewma`, first
-  and last.
-- **Float combines** are exact up to rounding, in an order the commits
-  decide.
+**The monoid form.** A fold over a distributed stream is written as a
+lift, a combine and an identity:
+
+- `map:` lifts one element to an accumulator, or is absent when the
+  element is the accumulator (`f64_add(_, _)` over `f64`);
+- the step combines two accumulators of one type;
+- `init` is the accumulator of no element, which the combine leaves the
+  other as it is beside.
+
+The build compiles the step a second time as the **combine**, a fold
+of the step over the leaves of one accumulator (hidden lists
+`__dist_<k>_<j>` the cell passes it), and refuses a step that does not
+combine two accumulators of the type it answers (so `welford_step`,
+`ewma_step`). Also refused: `last:` and `unstep:`, `split:` and `keep:`
+on a fold over it (§14), a zip of it with another stream, `keep:` on the
+stream, and `distributed: true` on a stream that is not `shared`.
+
+**The standard library's** lifts and combines (`reducers.polydat`):
+`welford_of` with `welford_merge`, `kahan_of` with `kahan_merge`, and
+`extremum_of` with `min_merge` and `max_merge`, each leaving the other
+accumulator exactly as it is beside the accumulator of no sample.
+
+**Documented, not refused.** A median and a quantile do not combine,
+so they do not distribute. A float combine rounds, so the last bits of
+a distributed float depend on the order in which the accumulators met,
+which no distributed stream fixes; a combine that is not commutative
+and associative answers per that order. polydat checks neither.
 
 ### 3.13 Fibers: the default case
 
@@ -1546,14 +1635,15 @@ mutable state (composition_substrate.md L1).
   tuple, and no host appends into an activation. So an extern of stream
   type there is refused at build. Reading the enclosing stream's kept
   list is allowed, and a fold over it folds the list.
-- **Cells.** An owned slot cannot be bound to a shared cell.
-  `bind_input_cell` and `attach_shared_cell` refuse it
-  (`SharedCellError::StreamOwned`), and the binder never writes one.
-  The one cell a stream has is a parent's `shared` stream's
-  `StreamCell`. The binder attaches it to the kernels under the parent
-  as writers (§3.11), and a host cannot attach one by hand.
-  `set_input` on a stream or an owned slot is
-  `WriteError::StreamSlot`, naming `append`.
+- **Cells.** A host cannot attach a cell to an owned slot:
+  `attach_shared_cell` refuses it (`SharedCellError::StreamOwned`), and
+  the binder binds no cell of a scope around a kernel to a slot the
+  kernel's own streams own, nor carries one past it. A `shared`
+  stream's slots are bound to the cells of its own `StreamCell`
+  (§3.11.2), which the binder attaches to the kernels under the scope as
+  it attaches any `shared` register. `set_input` on a stream or an
+  owned slot is `WriteError::Stream` with `StreamRefusal::OwnedSlot`,
+  naming `append`.
 
 ### 5.5 The host surface
 
@@ -1572,7 +1662,12 @@ engine provides only `streams_mut()` and `set_input_at`:
 | `append_at`, `append_columns_at`, `close_segment_at`, `end_stream_at` | the same writes, through a `StreamRef` |
 | `streams(&self) -> Vec<StreamInfo>` | the streams, input and product: name, element type, `keep`, whether it is a product stream, whether it has ended |
 
-`ScopeKernel::release_child` changes signature to `Result<(), WriteThroughError>` and runs a child's end flush (§3.10.2). No other lifecycle method is added.
+`ScopeKernel::release_child` keeps its signature, and publishes the
+released child's outboxes as its drop would (§3.10.2). No other
+lifecycle method is added. `Kernel::streams` lists, after the kernel's
+own streams, the `shared` input streams of the scopes around it that it
+may append to, each with its count, its contributions applied and
+failed, and its contributions discarded after its end.
 
 `Assigner` and `Accessor` are not extended in this design (§10, §11).
 Reading the products is an ordinary `pull` or `Accessor` read of their
@@ -1745,7 +1840,7 @@ that the kernel answers the model's value:
 | **Element kinds** | A, B and C on a record stream, a scalar stream (each carrier and `str`), and parallel streams. On parallel streams, appends one stream at a time and through `append_streams` answer the same, and `ZipBehind` is refused with nothing written. |
 | **Cascades** | The phases-then-blocks example of §3.9.4 on each element kind. One append crossing several boundaries at both levels. A host close at level 1 propagating to level 2. Two consumers of one product stream. A `last:` carry over a product stream. A failure at level 2 refusing the whole write. The cycle refusal. |
 | **End of stream** | Each script ends at each position: before any element, mid-segment, right after a data split, and right after a host close. Each runs through a two-level cascade and is checked against the model for the final products at both levels (none appended for an empty open segment), `stream_ended` at both levels, `Ended` refusals of an append, a close and a second end after it, `DerivedStream` on ending a product stream, and a `reset_inputs` that reopens. `release_child` delivers a child's final products to a parent's stream. |
-| **Parent-owned and distributed streams** | On real threads by default (§3.13). Two and three children write one parent stream, by host appends and by product write-through, each with its own cascade. They commit in every interleaving and are released in each order, one is dropped without release, and one is spawned after another was released. Checked: exact results for commutative integer folds; exactly-once delivery; atomic contributions (a failing contribution leaves the parent as before it); the stream ending at the observation that finds the parent's end, no writer and an empty inbox. Also `StreamSealed`, `LiveWriters`, the parent's reset with live writers, forks of a parent and of a writer, and the three-level sum of §3.12.4 and the N-fiber sum and Welford of §3.13 against the model. |
+| **Shared and distributed streams** | `tests/shared_streams.rs`, against the model `tests/common/stream_model.rs`. A shared stream read live by a fork, a fork of a fork and a kernel bound under the scope. Two and three writers (a fork, a bound child, a scope module) in every commit order, bit for bit. A writer dropped without a commit, applied by the next read on every engine, a read after a coordinate put included. A commit after the owner's end refused and a drop after it counted. A cascade in the scope over a writer's contribution, the scope's host close and its end. A failing contribution not applied, by a commit and by a read. `release_child`'s publish. A child declaring the name writes its own. The refusals. On real threads (`std::thread::scope`): integer sums exact under any interleaving, every non-empty publish applied exactly once, a reader's total that only grows, a Welford within reordering error, failing contributions applied atomically, a writer unwound by a panic delivering what it appended, and the fiber shape of §3.13. |
 | **Short-form map** | On ordinary folds over ranges and lists, `map: to_f64(i)` equals `map: to_f64(_)` on every engine. |
 | **Lifecycle** | Fork mid-segment, then divergent appends to each. `reset_inputs` drops a half-open segment. `init` leaves a carry that reads no constant and restarts one that does. `create_kernel` starts empty. |
 | **Refusals** | Every refusal by its text: a stream in a `for` body, a fold over a parent's stream, `unstep` without `last:`, `keep:` without `split:`, `last: N` above `keep`, a step reading an extern or a per-cycle wire, a stream extern with a default, `set_input` on an owned slot, a cell bind, a close of an input stream, a cascade cycle. |
@@ -1854,15 +1949,16 @@ This is the owner's standing rule.
     the `vec_f64` family). There is no word for a stream of a record,
     and retention would need a separate place. The `fn(…)` shape takes
     any element type and a named argument.
-16. **New lifecycle surface: `Kernel::finish`, a `Drop` hook,
-    `merge_streams`** (the third revision of this design). polydat
-    already has a scope's lifecycle in `spawn`, `commit_write_throughs`
-    and `release_child`. A second set would give hosts two ways to end a
-    child that could disagree. The only extension taken is the `Weak`
-    handle in `ChildEntry`, so `release_child` can reach the child it
-    ends (§3.10.2). A `Drop` hook could not report a failure, would run
-    steps during unwinding, and is not where polydat ends anything
-    today.
+16. **New lifecycle surface: `Kernel::finish`, a `Drop` hook that
+    flushes, `merge_streams`** (the third revision of this design).
+    polydat already has a scope's lifecycle in construction,
+    `commit_write_throughs` and drop, which every host path has. A
+    second set would give hosts two ways to end a child that could
+    disagree. The extensions taken are the `Weak` handle in
+    `ChildEntry`, so `release_child` can reach the child it releases,
+    and the `Drop` of a writer's outbox, which publishes and computes
+    nothing (§3.10.2, §3.11.5): a drop that ran steps could not report a
+    failure and would run them during unwinding.
 16a. **Contributions merged in a fixed lane order** (the same
     revision). The ordering cost buys nothing for commutative folds,
     which are the point at this level. The owner chose indeterminate
@@ -1982,33 +2078,29 @@ on their own.
    - Tests: §8.2 "Segments", "Split as a function", "Element kinds",
      "Cascades" and "End of stream"; the worked examples of §3.4, §3.5,
      §3.8.1 and §3.9.4; lifecycle mid-segment.
-5a. **Parent-owned streams (§3.11), on the existing hooks.**
-   - Add `StreamCell`, a `SharedCell` content: an inbox, the registered
-     writers by `ChildName`, and the seal. The revision and intent bit
-     are the cell's own.
-   - Accept `shared x: stream(…) := []`.
-   - Register a writer in `ScopeKernel::spawn`'s attach
-     (`materialize_wiring_from_outer`).
-   - Resolve a child's `append` to a visible parent stream, and add the
-     stream write-through rewrite in `finalize`, carried by
-     `set_write_throughs`.
-   - Make `commit_write_throughs` publish the outbox as one
-     contribution.
-   - Make the parent's cell check (`cells_dirty`/`refresh_cells`,
-     `check_cell_clean`) apply the inbox through the cascade, and apply
-     it at every parent stream write.
-   - Add the seal at the parent's end, and `StreamSealed` in `spawn`.
-   - `release_child`: the `Weak` handle in `ChildEntry`, the end flush
-     and commit, the unregistration, `LiveWriters`, and the `Result`
-     return.
-   - Tests: §8.2 "Parent-owned and distributed streams", on threads,
-     and §3.11.7 as a doc example test.
+5a. **Shared streams (§3.11), on the existing hooks.** Built.
+   - `StreamCell`: the state of the `shared` streams, their carries and
+     products, the inbox, the constants, and the body kernels; its slot
+     cells are `shared` registers, each linked back to it.
+   - Accept `shared x: stream(…) := []`, and `stream_dropped`.
+   - Resolve a writer's `append` to its own program's `shared` stream or
+     to one of a scope around it, through the count's cell among the
+     cells in its scope, into an outbox of its own.
+   - Make `commit_write_throughs` publish each outbox as one
+     contribution and apply the inbox, and the outbox's `Drop` publish
+     it.
+   - Make a read of a slot cell (`SharedCell::settle`, on the compiled
+     engines' refresh and the interpreter's read of a cell-bound input)
+     apply a pending inbox, and the declaring kernel's every write too.
+   - The owner's end; `NotOwner` for any other kernel's end or close.
+   - `release_child`: the `Weak` handle in `ChildEntry` and the publish.
+   - Tests: §8.2 "Shared and distributed streams", on threads.
    - Docs:
      - scope_model.md §6: the stream cell, a commit's contribution;
      - subcontext_construction.md §3.1, §4.1 and §5: the stream
        write-through, `release_child`'s end flush, the commit;
      - cross_fiber_invalidation.md: the stream cell's revision path.
-5b. **Distributed streams (§3.12).**
+5b. **Distributed streams (§3.12).** Built, with the departures of §14.
    - Add `distributed: true`, and the inheritance in `finalize` (and at
      bind for program matter).
    - Add the monoid-form check, the outbox carry, and its close at
@@ -2197,3 +2289,95 @@ above:
   copy of the state a failing step restores, the comprehension opened
   over the batch, and the kept lists and slots put. A program with no
   stream pays nothing: `xtask perf-guard` shows every rung unchanged.
+
+What 0.19.0 builds of §3.10.2 and §3.11 (shared streams), and how it
+differs from the text above:
+
+- **Where the state lives.** The declaring kernel makes the stream cell
+  when its program's streams are recorded (at build, or when a kernel
+  is created from the program); the stream's slots, its carries' and
+  their product streams' are `shared` registers whose cells the stream
+  cell publishes, each linked back to it (`SharedCell::link_stream`).
+  A kernel built under the scope finds the stream by the cell of its
+  count, `__stream_count_<name>`, among the cells in its scope.
+- **A child binding named as the scope's stream** (§3.11.1, "the shared
+  write-through rewrite applied to a stream", a segmented writer) is not
+  built: a kernel built under the scope writes the scope's stream by
+  host appends alone, and its outbox holds the elements it appended.
+  §3.11.5's open segment closed at a drop therefore has no case.
+- **The engine a contribution runs on** is that of the kernel that made
+  the cell, whichever kernel applies it, so a contribution answers the
+  same whoever applies it.
+- **Constants.** The cell takes the constants its carries read (their
+  starts, filled arguments and split `const`s) from the declaring
+  kernel, at the build and at each of its initializations; a
+  contribution published before the declaring kernel gave them waits in
+  the inbox. Only the declaring kernel's `Kernel::init` restarts a
+  carry over a `shared` stream that reads a `const`.
+- **A contribution a read applied and that fails** is counted
+  (`StreamInfo::failed`), not raised by the read, which has no error to
+  return; the commit that applies one returns it. The refusal names the
+  stream, not the writer, which has no name.
+- **The refusal after the end** is `WriteThroughError::Stream` holding
+  `WriteError::Stream` with `StreamRefusal::Ended`, not a `StreamEnded`
+  variant.
+- **Only the declaring kernel** ends a `shared` stream or closes a
+  segment of a product stream of it; a fork or a kernel built under the
+  scope is refused (`StreamRefusal::NotOwner`).
+- **`reset_inputs`** leaves a `shared` stream as it is, as it leaves
+  every slot bound to a cell; `reset_to_program` and a kernel created
+  from the program start a stream cell of their own.
+- **A write through a `StreamRef`** checks the reference's program and
+  then takes the path a write by the stream's name takes, resolving the
+  name again, so that a `shared` stream's reference writes the cell on
+  the declaring kernel and the outbox on a fork; a reference is made for
+  a stream of the kernel's own program alone.
+- **`ScopeKernel::commit_write_throughs`** commits the kernel whether or
+  not its module has write-throughs, so a spawned child's appends are
+  published by it.
+- **Costs** (release build, `instructions:u`, the difference of two runs
+  of `shared_streams::measure_shared`, on the interpreter, the closure
+  tier, native and pure native, each a whole `pull` or write). A fork's
+  clean read of a carry over a `shared` stream costs 541, 564, 564 and
+  544 instructions, against 544, 564, 575 and 535 for a read of a plain
+  `shared` register in the same program. The declaring kernel's append
+  of one element (the lock, the inbox, the cascade, the slot cells'
+  publication) costs about 17,300, 16,100, 15,700 and 15,700, and a
+  writer's append of one element and its commit (the publish and the
+  apply) about 17,000, 16,600, 16,200 and 16,300. On the compiled
+  engines that is 530 to 630 more than the declaring kernel's write,
+  the outbox's push and publish and a second taking of the lock; on the
+  interpreter it is no more. Nearly all of either is the apply, the
+  carries' fold of one element. A fork's read after
+  the declaring kernel's append costs about 1,600 more than the append
+  alone, the refresh of the moved cells.
+
+What 0.19.0 builds of §3.12 and §3.13 (distributed streams), and how it
+differs from the text above:
+
+- **No program matter is inherited.** A kernel built under the scope
+  gets its instance at its binding, from the scope's definitions behind
+  the cell's `Arc`; its program is not extended with the stream or the
+  folds, so it reads its view only through an input named as a fold's
+  value, and cannot call `stream_count(xs)`.
+- **`split:` and `keep:` on a fold over a distributed stream are
+  refused**, where §3.12 refused only a split reading `prev` or
+  `first`: what a segment of elements no kernel holds together is, and
+  when its products would go up, is not decided by this design, and is
+  left for one that decides it.
+- **A distributed stream keeps no element:** `keep:` on it is refused,
+  and its kept list, read as a value, is always empty.
+- **A kernel combines what the kernels under it sent at its own commit**,
+  not at a read: its view lags its children's commits until then, and a
+  drop sends what waited on unopened.
+- **An instance takes the scope's constants when it is made** (at the
+  binding, or at a fork's first append); a later `Kernel::init` of the
+  scope that changes a `const` a fold reads does not reach instances
+  already made.
+- **A step written as an expression** (`step: acc + x`) is combined with
+  the element named as the fold's one element, so it combines when its
+  element is the accumulator; a record accumulator's step is a function.
+- **Costs.** An instance's append runs the fold's lift and combine per
+  element twice when the kernel has a view (its outbox's and its
+  view's), once otherwise; a commit takes the parent's lock once, and
+  at the scope applies one combine per fold.

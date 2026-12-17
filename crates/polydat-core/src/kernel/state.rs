@@ -478,6 +478,35 @@ impl PolydatKernel {
             streams,
         };
         k.refresh_scope_coordinates();
+        // The `shared` streams the program declares get a cell of their
+        // own over the kernel's new cells, which its initialization
+        // seeds (carried_folds.md §3.11.2).
+        crate::kernel::stream::own_cell(&mut k, false);
+        k
+    }
+
+    /// [`Self::from_program`] for a kernel that takes another's cells: no
+    /// stream cell of its own, which the caller replaces at once.
+    fn from_program_unowned(program: Arc<PolydatProgram>) -> Self {
+        let streams = program
+            .stream_defs()
+            .map(|d| Box::new(crate::kernel::stream::StreamsState::new(d.clone())));
+        let mut state = program.create_state();
+        let dummy = vec![0u64; program.coord_slots()];
+        state.seed_inputs(&dummy);
+        seed_shared_cells(&mut state, &program);
+        state.core.seed_output_cells(&program);
+        let write_throughs = program.write_throughs().to_vec();
+        let mut k = Self {
+            program,
+            state,
+            constants_folded: 0,
+            scope_coords: Vec::new(),
+            write_throughs,
+            transit_cells: Vec::new(),
+            streams,
+        };
+        k.refresh_scope_coordinates();
         k
     }
 
@@ -693,6 +722,7 @@ impl PolydatKernel {
             .expect("set_stream_defs must be called before program is shared")
             .set_stream_defs(defs.clone());
         self.streams = Some(Box::new(crate::kernel::stream::StreamsState::new(defs)));
+        crate::kernel::stream::own_cell(self, true);
     }
 
     /// The kernel's streams.
@@ -1192,8 +1222,12 @@ impl PolydatKernel {
     /// its program shape, otherwise Rule 2 in a builder's finalize
     /// over it sees no cells and produces no write-throughs.
     pub(crate) fn snapshot_with_cells(&self) -> PolydatKernel {
-        let mut snapshot = PolydatKernel::from_program(self.program.clone());
+        let mut snapshot = PolydatKernel::from_program_unowned(self.program.clone());
         snapshot.transit_cells = self.transit_cells.clone();
+        // The scope's `shared` streams are the same cell, which the
+        // snapshot reads and writes as a writer (carried_folds.md
+        // §3.11.2).
+        snapshot.streams = self.streams.as_ref().map(|s| Box::new(s.scope_view()));
         // Re-attach every cell from `self`'s input slots onto
         // the matching input slot of `snapshot`. Slot indices
         // and names are isomorphic since the program is the
@@ -1334,10 +1368,15 @@ impl PolydatKernel {
         // is what this scope's subtree reads (wire_materialization.md,
         // "Local-authoritative shadow"), so a cell from further out
         // under the same name is neither attached nor carried.
+        // The slots the child's own streams own are its own declarations
+        // too: a stream's writes alone put them, so no cell of a scope
+        // further out is bound to one, and none is carried past it
+        // (carried_folds.md §5.4).
         let local_declarations: std::collections::HashSet<String> = child
             .output_names()
             .into_iter()
             .filter(|n| declares_own_value(child, n))
+            .chain(crate::kernel::stream::owned_inputs(child))
             .collect();
         for entry in outer_cells {
             // This scope's own declaration is what its descendants
@@ -1463,6 +1502,12 @@ impl PolydatKernel {
                 }
             }
         }
+
+        // Step 2a — the child's instance of each distributed stream of a
+        // scope around it (carried_folds.md §3.12), whose value cells the
+        // child's inputs of the folds' names read in place of the
+        // parent's.
+        crate::kernel::stream::bind_child(child, outer).map_err(crate::KernelError::Cell)?;
 
         // Step 3 — initialize the child: now that step 2 has written
         // the enclosing scope's values into its inputs, every const is

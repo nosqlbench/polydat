@@ -1491,6 +1491,11 @@ macro_rules! impl_kernel_trait {
                 name: &str,
                 cell: crate::kernel::SharedCell,
             ) -> Result<(), crate::kernel::SharedCellError> {
+                if crate::kernel::stream::owns(self, name) {
+                    return Err(crate::kernel::SharedCellError::StreamOwned {
+                        name: name.to_string(),
+                    });
+                }
                 self.core.attach_cell(name, cell)
             }
             fn into_program(
@@ -1607,7 +1612,9 @@ macro_rules! impl_kernel_trait {
                         }
                     })?;
                 }
-                Ok(())
+                // Then the appends to `shared` streams this kernel made
+                // as a writer (carried_folds.md §3.11.3).
+                crate::kernel::stream::commit(self).map_err(crate::kernel::WriteThroughError::stream)
             }
             fn program_id(&self) -> crate::kernel::ProgramId {
                 crate::kernel::ProgramId(self.core.program_identity())
@@ -1680,6 +1687,13 @@ macro_rules! impl_kernel_trait {
             }
             fn input_is_cell_bound_at(&self, _: crate::kernel::Seal, index: usize) -> bool {
                 self.core.externs.is_cell_bound_at(index)
+            }
+            fn input_cell_at(
+                &self,
+                _: crate::kernel::Seal,
+                index: usize,
+            ) -> Option<crate::kernel::SharedCell> {
+                self.core.externs.cell_at(index)
             }
             fn plan_put(
                 &self,
@@ -1803,6 +1817,7 @@ macro_rules! impl_kernel_trait {
             ) {
                 *self.core.externs.streams_slot() =
                     Some(Box::new(crate::kernel::stream::StreamsState::new(defs)));
+                crate::kernel::stream::own_cell(self, true);
             }
             /// The steps that run the late node of the slots' number run
             /// the node's own closure from here on, where the engine
@@ -1884,6 +1899,10 @@ macro_rules! impl_kernel_trait {
                 self.core.drive.coords.clear();
                 self.core.drive.put = false;
                 self.core.externs.reset_to_program(&mut self.core.buffer);
+                // The `shared` streams the program declares get a cell of
+                // their own over the new cells, which the kernel's
+                // initialization seeds (carried_folds.md §3.11.2).
+                crate::kernel::stream::own_cell(self, false);
                 // The steps are the program's again: a created kernel
                 // runs no node a late constant's initialization bound
                 // until its own initialization binds one.

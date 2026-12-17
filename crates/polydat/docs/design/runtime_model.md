@@ -903,3 +903,12 @@ which leaves inputs as they are; its slots are externs, so no wire is
 special-cased; and it is a program transform of `fold`. A count kept
 across reads is still no runtime facility: `stream_count` counts the
 elements written, not the reads.
+
+A `shared` stream (carried_folds.md §3.11) is a register of the scope
+that declares it, which every fork and every kernel built under the scope
+writes. Its value is the sequence of contributions applied to it, each one
+writer's appends since its last publish, applied once, as one write; the
+order of two writers' contributions is the order their publishes take the
+stream's lock, which no condition above fixes, so condition 1 holds of a
+fold over it only when the fold is commutative and associative. polydat
+does not check that, and says so where the stream is declared.

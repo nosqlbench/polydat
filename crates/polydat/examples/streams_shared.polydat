@@ -1,0 +1,67 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_shared.polydat — a stream the scope owns, read by every fork
+// and every kernel built under it (carried_folds.md §3.11).
+//
+// `shared xs: stream(T, keep: N) := []` is a stream that is a register
+// of the scope that declares it, as a `shared` binding is one: its kept
+// list, its count, and the state of every fold over it, segments and
+// cascades included, are one state, which the scope holds. `[]` is its
+// start, the empty history. A fork of the scope reads that state, not
+// a copy of it: what the scope appends after the fork was made, the
+// fork reads at its next read, through the revision check every engine
+// makes for a `shared` cell, and a kernel built under the scope reads
+// the kept list `xs` the same way.
+//
+// The script's own kernel is `scope`, the kernel of this program; a
+// line `on <kernel>` acts on another the script made. The scope appends
+// two elements, and a fork of it reads them:
+//
+//: append xs [1.0, 2.0]
+//: fork f
+//: on f expect total = 3.0
+//
+// The scope appends again; the fork, made before, reads the new state
+// at its next read, and so does a fork of the fork and a kernel bound
+// under the scope that reads the kept list:
+//
+//: append xs [4.0]
+//: on f expect total = 7.0
+//: on f expect count = 3
+//: fork ff of f
+//: on ff expect kept = [1.0, 2.0, 4.0]
+//: child c with extern xs: vec_f64; seen := xs
+//: on c expect seen = [1.0, 2.0, 4.0]
+//
+// A fold over the shared stream with `split:` is the scope's too, and
+// so is a cascade over its products: pairs of elements, and sums of two
+// pairs. The scope closes `rounds`, a segment only the host closes:
+//
+//: append xs [8.0, 16.0]
+//: on f expect pairs = [3.0, 12.0]
+//: on f expect quads = []
+//: close rounds
+//: on ff expect round_sums = [31.0]
+//
+// The scope ends the stream: every segmented fold over it flushes its
+// open segment, if it holds an element, down the cascade.
+//
+//: end xs
+//: on f expect pairs = [3.0, 12.0, 16.0]
+//: on f expect quads = [15.0, 16.0]
+//: on f expect ended = true
+
+input cycle: u64
+
+shared xs: stream(f64, keep: 4) := []
+
+total := fold(for x in xs, f64_add(_, _), 0.0)
+count := stream_count(xs)
+kept := xs
+ended := stream_ended(xs)
+
+pairs := fold(for x in xs, f64_add(_, _), 0.0, split: n == 2, keep: 8)
+quads := fold(for p in pairs, f64_add(_, _), 0.0, split: n == 2, keep: 8)
+rounds := fold(for x in xs, f64_add(_, _), 0.0, split: false, keep: 8)
+round_sums := rounds

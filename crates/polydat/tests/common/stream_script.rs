@@ -18,9 +18,30 @@
 //!
 //! An expected value is written as [`render`] writes the value the
 //! kernel answers: `3.0`, `7`, `true`, `[1.5, 3.0]`, `none`.
+//!
+//! A script may hold a tree of kernels (carried_folds.md §3.11 to
+//! §3.13). The program's own kernel is `scope`; each step acts on it
+//! unless it is prefixed with `on <kernel>`. The kernels a script makes:
+//!
+//! ```text
+//! //: fork f1                         // a fork of `scope`
+//! //: fork f2 of f1                   // a fork of `f1`
+//! //: child c1 of f1                  // `bind_under(f1, …)` of a program of a coordinate
+//! //: child c2 of f1 with seen := xs  // … whose program also binds `seen := xs`
+//! //: module m1 of c1                 // a scope module of a coordinate, instantiated under `c1`
+//! //: on c1 append xs [1.0]
+//! //: commit c1                       // `commit_write_throughs`, which succeeds
+//! //: commit c1 refused               // … which is refused
+//! //: drop c1
+//! //: on f1 expect total = 3.0
+//! ```
+
+use std::collections::HashMap;
 
 use polydat::ast::{PortType, SliceArc, Value};
+use polydat::dsl::CompileOptions;
 use polydat::kernel::Kernel;
+use polydat::kernel::subcontext::{BodyFragment, SourceContext, SubcontextBuilder};
 
 /// One line of a script.
 #[derive(Debug, Clone)]
@@ -39,6 +60,20 @@ pub enum Step {
     Reset,
     /// The output holds the value written.
     Expect(String, String),
+    /// The step, on the kernel named.
+    On(String, Box<Step>),
+    /// A fork of the second kernel, named by the first.
+    Fork(String, String),
+    /// A kernel bound under the second (`bind_under`), named by the
+    /// first, of a program of a coordinate and the bindings given.
+    Child(String, String, String),
+    /// A scope module of a coordinate, instantiated under the second
+    /// kernel, named by the first.
+    Module(String, String),
+    /// `commit_write_throughs` on the kernel, and whether it is refused.
+    Commit(String, bool),
+    /// Drop the kernel.
+    Drop(String),
 }
 
 /// The script of `source`, in order.
@@ -48,8 +83,28 @@ pub fn script(source: &str) -> Vec<Step> {
         let Some(rest) = line.trim_start().strip_prefix("//: ") else {
             continue;
         };
-        let rest = rest.trim();
+        steps.push(step(rest.trim(), line));
+    }
+    steps
+}
+
+/// One step of a script, `rest` with its `//: ` taken off.
+fn step(rest: &str, line: &str) -> Step {
+    {
         let (verb, args) = rest.split_once(' ').unwrap_or((rest, ""));
+        // `<new>` or `<new> of <parent>`, the parent `scope` by default.
+        let made = |args: &str| -> (String, String, String) {
+            let (head, with) = match args.split_once(" with ") {
+                Some((h, w)) => (h, w.trim().to_string()),
+                None => (args, String::new()),
+            };
+            let words: Vec<&str> = head.split_whitespace().collect();
+            match words.as_slice() {
+                [name] => (name.to_string(), "scope".to_string(), with),
+                [name, "of", parent] => (name.to_string(), parent.to_string(), with),
+                _ => panic!("`{line}`: write `<name> [of <kernel>]`"),
+            }
+        };
         let pairs = |args: &str| -> Vec<(String, String)> {
             split_top(args)
                 .into_iter()
@@ -59,7 +114,32 @@ pub fn script(source: &str) -> Vec<Step> {
                 })
                 .collect()
         };
-        steps.push(match verb {
+        match verb {
+            "on" => {
+                let (kernel, rest) = args.split_once(' ').expect("on <kernel> <step>");
+                Step::On(kernel.to_string(), Box::new(step(rest.trim(), line)))
+            }
+            "fork" => {
+                let (name, of, _) = made(args);
+                Step::Fork(name, of)
+            }
+            "child" => {
+                let (name, of, with) = made(args);
+                Step::Child(name, of, with)
+            }
+            "module" => {
+                let (name, of, _) = made(args);
+                Step::Module(name, of)
+            }
+            "commit" => {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                match words.as_slice() {
+                    [name] => Step::Commit(name.to_string(), false),
+                    [name, "refused"] => Step::Commit(name.to_string(), true),
+                    _ => panic!("`{line}`: write `commit <kernel> [refused]`"),
+                }
+            }
+            "drop" => Step::Drop(args.trim().to_string()),
             "append" => {
                 let (name, list) = args.split_once(' ').expect("append <stream> <list>");
                 Step::Append(name.to_string(), list.trim().to_string())
@@ -77,9 +157,8 @@ pub fn script(source: &str) -> Vec<Step> {
                 Step::Expect(name.trim().to_string(), value.trim().to_string())
             }
             other => panic!("unknown script step `{other}` in `{line}`"),
-        });
+        }
     }
-    steps
 }
 
 /// `text` split at the spaces outside brackets.
@@ -182,13 +261,104 @@ pub fn render(value: &Value) -> String {
     }
 }
 
+/// The kernels of a script: `scope`, the program's, and the ones the
+/// script made, by name.
+struct Tree<'a> {
+    scope: &'a mut dyn Kernel,
+    made: HashMap<String, Box<dyn Kernel>>,
+}
+
+impl Tree<'_> {
+    fn get(&mut self, name: &str) -> &mut dyn Kernel {
+        if name == "scope" {
+            return &mut *self.scope;
+        }
+        match self.made.get_mut(name) {
+            Some(k) => k.as_mut(),
+            None => panic!("the script made no kernel `{name}`"),
+        }
+    }
+
+    fn get_ref(&self, name: &str) -> &dyn Kernel {
+        if name == "scope" {
+            return &*self.scope;
+        }
+        match self.made.get(name) {
+            Some(k) => k.as_ref(),
+            None => panic!("the script made no kernel `{name}`"),
+        }
+    }
+}
+
 /// Replay `steps` on `k`: every write, and, when `check`, every
 /// expectation, which `skip_none` leaves out where it expects `none`
 /// (pure native code carries no `None`). Panics naming `what` at the
 /// first that does not hold.
 pub fn replay(k: &mut dyn Kernel, steps: &[Step], check: bool, skip_none: bool, what: &str) {
+    let mut tree = Tree {
+        scope: k,
+        made: HashMap::new(),
+    };
     for (i, step) in steps.iter().enumerate() {
         let at = format!("{what}: step {} ({step:?})", i + 1);
+        play(&mut tree, "scope", step, check, skip_none, &at);
+    }
+}
+
+/// Play one step on the kernel `on` of `tree`.
+fn play(tree: &mut Tree<'_>, on: &str, step: &Step, check: bool, skip_none: bool, at: &str) {
+    {
+        match step {
+            Step::On(name, inner) => play(tree, name, inner, check, skip_none, at),
+            Step::Fork(name, of) => {
+                let fork = tree.get_ref(of).fork();
+                tree.made.insert(name.clone(), fork);
+            }
+            Step::Child(name, of, with) => {
+                let parent = tree.get_ref(of);
+                let mut source = String::from("input cycle: u64\n");
+                for statement in with.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    source.push_str(statement);
+                    source.push('\n');
+                }
+                let options = CompileOptions::default().engine(parent.engine());
+                let program = polydat::dsl::compile(&source, &options)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"))
+                    .into_program();
+                let child = polydat::kernel::bind_under(parent, program, &[])
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                tree.made.insert(name.clone(), child);
+            }
+            Step::Module(name, of) => {
+                let parent = tree.get_ref(of);
+                let mut b = SubcontextBuilder::under(parent);
+                b.context(SourceContext::new(name.clone()));
+                b.body(BodyFragment::PolydatSource(
+                    "input cycle: u64\n".to_string(),
+                ));
+                let module = b.finalize().unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let child = module
+                    .instantiate_under(parent, parent.engine(), &[])
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                tree.made.insert(name.clone(), child);
+            }
+            Step::Commit(name, refused) => {
+                let result = tree.get(name).commit_write_throughs();
+                assert_eq!(result.is_err(), *refused, "{at}: {result:?}");
+            }
+            Step::Drop(name) => {
+                tree.made
+                    .remove(name)
+                    .unwrap_or_else(|| panic!("{at}: no kernel `{name}` to drop"));
+            }
+            other => play_on(tree.get(on), other, check, skip_none, at),
+        }
+    }
+}
+
+/// Play one step of a single kernel's on `k`.
+fn play_on(k: &mut dyn Kernel, step: &Step, check: bool, skip_none: bool, at: &str) {
+    {
         match step {
             Step::Append(name, text) => {
                 let ty = member_type(k, name, "");
@@ -227,7 +397,7 @@ pub fn replay(k: &mut dyn Kernel, steps: &[Step], check: bool, skip_none: bool, 
             Step::Reset => k.reset_inputs(),
             Step::Expect(name, want) => {
                 if !check || (skip_none && want == "none") {
-                    continue;
+                    return;
                 }
                 if skip_none {
                     // Pure native code carries no `None`: a read whose
@@ -246,11 +416,12 @@ pub fn replay(k: &mut dyn Kernel, steps: &[Step], check: bool, skip_none: bool, 
                             assert!(message.contains("None"), "{at}: {message}");
                         }
                     }
-                    continue;
+                    return;
                 }
                 let got = render(&k.pull(name));
                 assert_eq!(&got, want, "{at}");
             }
+            other => panic!("{at}: {other:?} is no step of one kernel"),
         }
     }
 }

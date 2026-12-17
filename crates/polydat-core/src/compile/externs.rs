@@ -1381,6 +1381,11 @@ impl Externs {
         self.slot_at(index).is_some_and(|s| s.cell.is_some())
     }
 
+    /// The cell input `index` is bound to, if it is bound to one.
+    pub(crate) fn cell_at(&self, index: usize) -> Option<crate::kernel::SharedCell> {
+        self.slot_at(index).and_then(|s| s.cell.clone())
+    }
+
     /// The Rule 2 write-throughs this kernel commits.
     pub(crate) fn write_throughs(&self) -> &[(String, String)] {
         &self.scope.write_throughs

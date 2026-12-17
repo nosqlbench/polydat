@@ -1861,6 +1861,29 @@ ended flag. The folds over a stream, their `split:`, `keep:`, `last:` and
 [comprehension_forms.md](comprehension_forms.md) §9.5.5, "Carried
 folds"; the examples are `examples/streams_*.polydat`.
 
+A **`shared` stream**, `shared x: stream(T, keep: N) := []`, is a stream
+that is a register of the scope that declares it, as a `shared` binding
+is one ([carried_folds.md](carried_folds.md) §3.11, [scope_model.md](scope_model.md)
+§6.3). `[]`, the empty history, is its only start. Every fork of the
+scope and every kernel built under it reads its one state, and appends
+to it through an outbox of its own, which a commit or the kernel's drop
+publishes; the declaring kernel appends to it directly and ends it.
+`stream_dropped(x)` counts the contributions a writer's drop published
+after its end, which were discarded. A fold over it reads `shared`
+streams alone. With `distributed: true` every kernel under the scope
+folds its own elements and sends the accumulators, which the scope
+combines; its folds are in the monoid form, a lift (`map:`), a combine
+(the step) and an identity (`init`) ([carried_folds.md](carried_folds.md)
+§3.12).
+
+```polydat compile
+input cycle: u64
+shared latencies: stream(u64, keep: 16) := []
+observed := fold(for l in latencies, u64_add(_, _), 0)
+samples := stream_count(latencies)
+late := stream_dropped(latencies)
+```
+
 A module's output may be of a stream type, `-> (w: stream(T))`, written
 with no `keep:` (carried_folds.md §3.4.1, "Passing a rule once"). It is
 the module's one output, and the body binds it to a `fold` with
@@ -3253,7 +3276,8 @@ input_decl     ::= "input" ident (":" type_keyword)?
 extern_port    ::= "extern" ident ":" (type_keyword | stream_type) ("=" expr)?
 stream_type    ::= "stream" "(" (type_keyword | ident) ("," ("keep" ":" int_lit | "distributed" ":" bool_lit))* ")"
 
-binding        ::= modifier* ident (":" type)? ":=" expr   (* type: `shared` only *)
+binding        ::= modifier* ident (":" (type | stream_type))? ":=" expr
+                                          (* type: `shared` only; stream_type: `shared`, `:= []` *)
                 |  "(" ident ("," ident)* ")" ":=" expr
 modifier       ::= "const" | "shared" | "volatile"
 

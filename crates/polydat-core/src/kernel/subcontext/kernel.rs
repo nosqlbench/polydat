@@ -51,10 +51,14 @@ pub struct RootMarker;
 pub struct Child<P>(PhantomData<fn() -> P>);
 
 /// Internal record of a spawned child — used for the
-/// duplicate-spawn diagnostic.
+/// duplicate-spawn diagnostic, and to reach the child at its release.
 #[derive(Debug)]
 struct ChildEntry {
     site: SourceContext,
+    /// The child's kernel, held weakly: the caller owns the child, and a
+    /// release publishes what it appended to the `shared` streams of the
+    /// scopes around it (carried_folds.md §3.10.2).
+    kernel: Option<std::sync::Weak<Mutex<Box<dyn Kernel>>>>,
 }
 
 /// Typed wrapper around a kernel of any engine.
@@ -162,16 +166,27 @@ impl<M> ScopeKernel<M> {
             .contains_key(name)
     }
 
-    /// Drop the named child from this kernel's registry. The
-    /// child kernel itself is unaffected — only the registry
-    /// entry. After release, the same name may be spawned again
-    /// (typical for comprehension scopes that re-traverse per
-    /// iteration). See subcontext_construction.md §4.1.
+    /// Drop the named child from this kernel's registry. After release,
+    /// the same name may be spawned again (typical for comprehension
+    /// scopes that re-traverse per iteration). See
+    /// subcontext_construction.md §4.1.
+    ///
+    /// When the child is still alive, its appends to the `shared`
+    /// streams of the scopes around it that it has not committed are
+    /// published, as its drop would publish them: a hand-off that runs
+    /// no step, and a contribution to a stream that has ended is
+    /// discarded and counted (`stream_dropped`, carried_folds.md
+    /// §3.10.2). The child kernel is otherwise unaffected.
     pub fn release_child(&self, name: &ChildName) {
-        self.children
+        let entry = self
+            .children
             .lock()
             .expect("ScopeKernel children registry poisoned")
             .remove(name);
+        if let Some(kernel) = entry.and_then(|e| e.kernel).and_then(|w| w.upgrade()) {
+            let mut kernel = kernel.lock().unwrap_or_else(|p| p.into_inner());
+            crate::kernel::stream::release(kernel.as_mut());
+        }
     }
 
     /// Begin construction of a child sub-context
@@ -227,6 +242,7 @@ impl<M> ScopeKernel<M> {
                 name.clone(),
                 ChildEntry {
                     site: artifact.context.clone(),
+                    kernel: None,
                 },
             );
         }
@@ -265,13 +281,22 @@ impl<M> ScopeKernel<M> {
         let child_consumers = artifact.consumers.clone();
         let child_write_throughs = artifact.write_throughs.clone();
 
-        Ok(ScopeKernel::new_with_write_throughs(
-            name,
+        let child = ScopeKernel::new_with_write_throughs(
+            name.clone(),
             child_kernel,
             child_site,
             child_consumers,
             child_write_throughs,
-        ))
+        );
+        if let Some(entry) = self
+            .children
+            .lock()
+            .expect("ScopeKernel children registry poisoned")
+            .get_mut(&name)
+        {
+            entry.kernel = Some(Arc::downgrade(&child.inner));
+        }
+        Ok(child)
     }
 
     /// The Rule 2 write-through bindings carried by this kernel.
@@ -290,16 +315,16 @@ impl<M> ScopeKernel<M> {
     /// cell, where it becomes visible to the parent and to any
     /// sibling that shares the same cell.
     ///
-    /// No-op for kernels with no write-throughs.
+    /// It then publishes the kernel's appends to the `shared` streams of
+    /// the scopes around it ([`Kernel::commit_write_throughs`],
+    /// carried_folds.md §3.11.3), so a child with no write-through
+    /// commits those too.
     ///
     /// TYPE-STABLE (scope_model.md §6.1): each pending
     /// value passes the boundary of [`Kernel::commit_write_throughs`]:
     /// matching types pass, catalog adapters heal (widening), and an
     /// unhealable mismatch is an `Err` at the write site.
     pub fn commit_write_throughs(&self) -> Result<(), crate::kernel::WriteThroughError> {
-        if self.write_throughs.is_empty() {
-            return Ok(());
-        }
         self.lock_inner().commit_write_throughs()
     }
 }

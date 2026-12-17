@@ -1,8 +1,7 @@
 // Copyright 2024-2026 Jonathan Shook
 // SPDX-License-Identifier: Apache-2.0
 
-//! Streams and carried folds inside one kernel (carried_folds.md §2 to
-//! §3.10).
+//! Streams and carried folds (carried_folds.md §2 to §3.11).
 //!
 //! A stream is an input the host appends to. The compiler lowers each
 //! `extern x: stream(T, keep: N)` to slots of its own (the kept list of
@@ -18,11 +17,35 @@
 //! a copy of the state, and only when every carry succeeds commits the
 //! state and puts every slot the write reached. A failure writes
 //! nothing.
+//!
+//! # Shared streams
+//!
+//! A `shared x: stream(T, …) := []` is a register the scope that
+//! declares it owns (§3.11). Its state, with the carries over it and
+//! the product streams they make, lives in one `StreamCell`, and every
+//! slot it owns is bound to a `shared` cell the stream cell publishes,
+//! so every fork of the scope and every kernel built under it reads that
+//! one state, live, through the cell revision check every engine makes
+//! for any `shared` register.
+//!
+//! The kernel that declares the stream writes it directly. Every other
+//! kernel attached to the cell, a fork or a kernel built under the
+//! scope on any path, is a writer: its appends go to an `Outbox` of
+//! its own, which holds the elements as they were appended. Publishing
+//! hands the outbox to the cell's inbox under the cell's lock and runs
+//! no program code; it has two triggers, [`Kernel::commit_write_throughs`]
+//! and the outbox's `Drop`. A published contribution is applied, once,
+//! as one write through the owner's cascade, by whichever of the
+//! publishing commit or a reader's cell check takes the lock first.
+//!
+//! [`Kernel::commit_write_throughs`]: crate::kernel::Kernel::commit_write_throughs
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::ast::{PortType, SliceArc, Value};
-use crate::kernel::{Kernel, SEAL, WriteError};
+use crate::kernel::{Kernel, SEAL, SharedCell, WriteError};
 use crate::library::fold::FoldProgram;
 use crate::library::tile_render::BodyKernels;
 
@@ -63,6 +86,11 @@ pub enum StreamRefusal {
     },
     /// The slot is one a stream owns, which only its writes put.
     OwnedSlot,
+    /// The stream is a `shared` stream of the scope that declares it
+    /// (§3.11), and only the kernel that declares it ends it or closes
+    /// its segments: a fork of the scope, or a kernel built under it,
+    /// contributes by appending.
+    NotOwner,
     /// The write names the stream by a [`StreamRef`] resolved on a
     /// kernel of another program.
     OtherProgram,
@@ -74,7 +102,8 @@ impl std::fmt::Display for StreamRefusal {
             StreamRefusal::Unknown { known } => {
                 write!(
                     f,
-                    "it is no stream of this kernel; its streams are {known:?}"
+                    "it is no stream of this kernel, nor a `shared` stream of a scope around it; \
+                     its streams are {known:?}"
                 )
             }
             StreamRefusal::Ended => write!(
@@ -98,6 +127,13 @@ impl std::fmt::Display for StreamRefusal {
                 f,
                 "it is a slot a stream owns, which only the stream's writes put; append to the \
                  stream with `Kernel::append`"
+            ),
+            StreamRefusal::NotOwner => write!(
+                f,
+                "it is a `shared` stream of the scope that declares it, which only the kernel \
+                 that declares it ends or closes; a fork of the scope or a kernel built under it \
+                 appends, and its appends reach the stream when it commits \
+                 (`Kernel::commit_write_throughs`) or is dropped (carried_folds.md §3.11)"
             ),
             StreamRefusal::OtherProgram => write!(
                 f,
@@ -140,6 +176,16 @@ pub(crate) struct StreamDef {
     pub(crate) ended_input: String,
     /// The carry whose segments make it, for a product stream.
     pub(crate) producer: Option<usize>,
+    /// Whether its state lives in the scope's [`StreamCell`]: a `shared`
+    /// input stream, or the product stream of a carry over one.
+    pub(crate) shared: bool,
+    /// The slot that counts the contributions a `shared` input stream
+    /// discarded after its end (`stream_dropped`).
+    pub(crate) dropped_input: Option<String>,
+    /// Whether it is a distributed `shared` stream (§3.12): every kernel
+    /// built under the scope folds its own elements, and the scope
+    /// combines the accumulators each sends.
+    pub(crate) distributed: bool,
 }
 
 /// The program a split is evaluated by: the body's inputs it fills per
@@ -216,6 +262,48 @@ pub(crate) struct CarryDef {
     /// Whether its start or a filled argument reads a `const`, which
     /// `Kernel::init` may change, so initialization restarts it.
     pub(crate) reads_const: bool,
+    /// For a fold over a distributed stream, its combine (§3.12).
+    pub(crate) combine: Option<Combine>,
+}
+
+/// The combine of a fold over a distributed stream: its step over two
+/// accumulators, whose source is the leaves of one accumulator a writer
+/// sends.
+pub(crate) struct Combine {
+    pub(crate) fold: Arc<FoldProgram>,
+    /// The outputs its filled arguments are pulled from.
+    pub(crate) cascade_outputs: Vec<String>,
+    /// The hidden list inputs its source reads, one per leaf, by name:
+    /// what the fold's reads are matched to.
+    pub(crate) inputs: Vec<String>,
+    /// The outputs the fold's value is read by, one per leaf: the names a
+    /// kernel built under the scope reads its own instance's value by.
+    pub(crate) value_outputs: Vec<String>,
+}
+
+impl CarryDef {
+    /// The outputs a write pulls for this carry: its start's leaves, its
+    /// filled arguments, and the `const`s its split reads. Each is a
+    /// constant (§3.7), which a [`StreamCell`] takes once from the
+    /// kernel that declares it.
+    fn constant_outputs(&self) -> impl Iterator<Item = &String> {
+        let split: &[String] = match &self.form {
+            CarryForm::Segmented {
+                split: Split::Program(p),
+                ..
+            } => &p.consts,
+            _ => &[],
+        };
+        let combine: &[String] = match &self.combine {
+            Some(c) => &c.cascade_outputs,
+            None => &[],
+        };
+        self.init_outputs
+            .iter()
+            .chain(&self.cascade_outputs)
+            .chain(split)
+            .chain(combine)
+    }
 }
 
 impl std::fmt::Debug for CarryDef {
@@ -241,11 +329,32 @@ impl StreamDefs {
         self.streams.iter().any(|s| {
             s.count_input == input
                 || s.ended_input == input
+                || s.dropped_input.as_deref() == Some(input)
                 || s.columns.iter().any(|c| c.kept_input == input)
-        }) || self
-            .carries
-            .iter()
-            .any(|c| c.acc_inputs.iter().any(|a| a == input))
+        }) || self.carries.iter().any(|c| {
+            c.acc_inputs.iter().any(|a| a == input)
+                || c.combine
+                    .as_ref()
+                    .is_some_and(|m| m.inputs.iter().any(|a| a == input))
+        })
+    }
+
+    /// Every input the streams and carries own.
+    pub(crate) fn owned_inputs(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for s in &self.streams {
+            out.extend(s.columns.iter().map(|c| c.kept_input.as_str()));
+            out.push(&s.count_input);
+            out.push(&s.ended_input);
+            out.extend(s.dropped_input.as_deref());
+        }
+        for c in &self.carries {
+            out.extend(c.acc_inputs.iter().map(String::as_str));
+            if let Some(m) = &c.combine {
+                out.extend(m.inputs.iter().map(String::as_str));
+            }
+        }
+        out
     }
 
     fn index_of(&self, name: &str) -> Option<usize> {
@@ -254,6 +363,32 @@ impl StreamDefs {
 
     fn names(&self) -> Vec<String> {
         self.streams.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// Whether carry `c` reads a `shared` stream, so its state is the
+    /// scope's cell's.
+    fn carry_shared(&self, c: usize) -> bool {
+        self.carries[c]
+            .sources
+            .first()
+            .is_some_and(|&(s, _)| self.streams[s].shared)
+    }
+
+    /// The carries whose source is stream `s`, in cascade order.
+    fn carries_over(&self, s: usize) -> Vec<usize> {
+        (0..self.carries.len())
+            .filter(|&c| {
+                self.carries[c]
+                    .sources
+                    .first()
+                    .is_some_and(|&(t, _)| t == s)
+            })
+            .collect()
+    }
+
+    /// Whether any stream of the program is `shared`.
+    fn has_shared(&self) -> bool {
+        self.streams.iter().any(|s| s.shared)
     }
 }
 
@@ -293,19 +428,77 @@ struct CarryData {
     flushed: bool,
 }
 
-/// The streams of one kernel: the program's definitions and this
-/// state's data. A clone is a copy of the data (a fork's), with body
-/// kernels of its own.
+/// The data of a set of streams and carries: a kernel's own, or a
+/// [`StreamCell`]'s. A clone copies it, with body kernels of its own.
 #[derive(Debug, Clone)]
-pub struct StreamsState {
-    defs: Arc<StreamDefs>,
+struct Data {
     streams: Vec<StreamData>,
     carries: Vec<CarryData>,
     bodies: BodyKernels,
+}
+
+impl Data {
+    /// Every stream empty, every carry unseeded.
+    fn new(defs: &StreamDefs) -> Self {
+        Self {
+            streams: defs
+                .streams
+                .iter()
+                .map(|s| StreamData {
+                    count: 0,
+                    ended: false,
+                    kept: vec![Vec::new(); s.columns.len()],
+                })
+                .collect(),
+            carries: vec![CarryData::default(); defs.carries.len()],
+            bodies: BodyKernels::default(),
+        }
+    }
+}
+
+/// The streams of one kernel: the program's definitions, this state's
+/// data, the cell of the `shared` streams it declares, and the outboxes
+/// of the `shared` streams it writes as a writer.
+///
+/// A clone is a fork's (carried_folds.md §5.3, §3.11.2): a copy of the
+/// kernel's own streams, with body kernels of its own; the same cell,
+/// which the fork reads and writes as a writer, not as the declaring
+/// kernel; and no outbox, so nothing the original had appended is
+/// delivered twice.
+#[derive(Debug)]
+pub struct StreamsState {
+    defs: Arc<StreamDefs>,
+    data: Data,
     /// The input positions of the slots the streams and carries own,
     /// resolved on the kernel at its first write: a program's, so a fork
     /// and a reset keep them.
     slots: Option<Arc<Slots>>,
+    /// The cell of the `shared` streams the program declares.
+    cell: Option<Arc<StreamCell>>,
+    /// Whether this kernel is the one that declares them, which writes
+    /// the cell directly, seeds it and ends its streams, rather than a
+    /// fork of it, which writes through an outbox.
+    owner: bool,
+    /// The contributions this kernel has appended and not yet published,
+    /// one per `shared` stream it writes.
+    outboxes: Vec<Outbox>,
+    /// The kernel's instance of each distributed stream of a scope it is
+    /// built under, or of its own scope's for a fork (§3.12).
+    instances: Vec<Instance>,
+}
+
+impl Clone for StreamsState {
+    fn clone(&self) -> Self {
+        Self {
+            defs: self.defs.clone(),
+            data: self.data.clone(),
+            slots: self.slots.clone(),
+            cell: self.cell.clone(),
+            owner: false,
+            outboxes: Vec::new(),
+            instances: self.instances.iter().map(Instance::fork).collect(),
+        }
+    }
 }
 
 /// The input positions of the owned slots, per stream and per carry.
@@ -356,25 +549,25 @@ impl Slots {
 }
 
 impl StreamsState {
-    /// A new state over `defs`: every stream empty, every carry unseeded.
+    /// A new state over `defs`: every stream empty, every carry unseeded,
+    /// declared by this kernel. The cell of its `shared` streams is
+    /// made by [`own_cell`], once the kernel's slots have their cells.
     pub(crate) fn new(defs: Arc<StreamDefs>) -> Self {
-        let streams = defs
-            .streams
-            .iter()
-            .map(|s| StreamData {
-                count: 0,
-                ended: false,
-                kept: vec![Vec::new(); s.columns.len()],
-            })
-            .collect();
-        let carries = vec![CarryData::default(); defs.carries.len()];
         Self {
+            data: Data::new(&defs),
             defs,
-            streams,
-            carries,
-            bodies: BodyKernels::default(),
             slots: None,
+            cell: None,
+            owner: true,
+            outboxes: Vec::new(),
+            instances: Vec::new(),
         }
+    }
+
+    /// The state of a kernel whose program declares no stream, which
+    /// writes a `shared` stream of a scope around it: outboxes alone.
+    fn writer_only() -> Self {
+        Self::new(Arc::new(StreamDefs::default()))
     }
 
     /// The program's definitions.
@@ -383,11 +576,26 @@ impl StreamsState {
     }
 
     /// Back to a new state: what `reset_inputs` and `reset_to_program`
-    /// leave.
+    /// leave of the kernel's own streams. The cell, whose register is
+    /// the scope's, and the outboxes, which hold contributions to
+    /// registers of a scope around this one, are kept.
     pub(crate) fn clear(&mut self) {
-        let slots = self.slots.take();
-        *self = Self::new(self.defs.clone());
-        self.slots = slots;
+        self.data = Data::new(&self.defs);
+    }
+
+    /// The same streams as a view of the same scope: the kernel's own
+    /// streams empty, the cell shared, no outbox. What a scope snapshot
+    /// holds (`PolydatKernel::cell_scope_snapshot`).
+    pub(crate) fn scope_view(&self) -> Self {
+        Self {
+            defs: self.defs.clone(),
+            data: Data::new(&self.defs),
+            slots: self.slots.clone(),
+            cell: self.cell.clone(),
+            owner: false,
+            outboxes: Vec::new(),
+            instances: self.instances.iter().map(Instance::fork).collect(),
+        }
     }
 }
 
@@ -408,6 +616,21 @@ pub struct StreamInfo {
     pub count: u64,
     /// Whether it has ended.
     pub ended: bool,
+    /// Whether it is a `shared` stream of the scope (carried_folds.md
+    /// §3.11), or the product stream of a fold over one: its state is
+    /// the scope's, which every fork and every kernel built under the
+    /// scope reads.
+    pub shared: bool,
+    /// For a `shared` input stream: how many contributions were applied
+    /// to it, each one write through its cascade.
+    pub contributions: u64,
+    /// For a `shared` input stream: how many contributions failed when
+    /// they were applied, and were not.
+    pub failed: u64,
+    /// For a `shared` input stream: how many contributions arrived after
+    /// its end from a writer's drop, and were discarded
+    /// (`stream_dropped`).
+    pub dropped: u64,
 }
 
 /// The list type whose elements are of `ty`.
@@ -506,12 +729,25 @@ struct Touched {
     carries: Vec<bool>,
 }
 
+/// One slot a write puts, by what owns it.
+#[derive(Debug, Clone, Copy)]
+enum Owned {
+    Kept(usize, usize),
+    Count(usize),
+    Ended(usize),
+    Acc(usize, usize),
+}
+
 fn take(k: &mut (impl Kernel + ?Sized)) -> Option<Box<StreamsState>> {
     crate::kernel::KernelInternals::take_streams(k, SEAL)
 }
 
 fn put_back(k: &mut (impl Kernel + ?Sized), state: Box<StreamsState>) {
     crate::kernel::KernelInternals::put_streams(k, SEAL, state)
+}
+
+fn view(k: &(impl Kernel + ?Sized)) -> Option<&StreamsState> {
+    crate::kernel::KernelInternals::streams_ref(k, SEAL)
 }
 
 fn pull_named(k: &mut (impl Kernel + ?Sized), name: &str) -> Value {
@@ -531,258 +767,423 @@ fn put_named(k: &mut (impl Kernel + ?Sized), name: &str, value: Value) -> Result
     crate::kernel::KernelInternals::set_input_at(k, SEAL, index, value)
 }
 
-/// The streams `k` declares, listed.
+/// The info of stream `s` of `defs` over its data `data`.
+fn info_of(def: &StreamDef, data: &StreamData) -> StreamInfo {
+    StreamInfo {
+        name: def.name.clone(),
+        members: def
+            .columns
+            .iter()
+            .map(|c| (c.member.clone(), c.ty))
+            .collect(),
+        keep: def.keep,
+        product: def.producer.is_some(),
+        count: data.count,
+        ended: data.ended,
+        shared: def.shared,
+        contributions: 0,
+        failed: 0,
+        dropped: 0,
+    }
+}
+
+/// The info of stream `s` of a cell, from under its lock.
+fn cell_info(def: &StreamDef, inner: &CellInner, s: usize) -> StreamInfo {
+    let mut info = info_of(def, &inner.data.streams[s]);
+    info.contributions = inner.applied[s];
+    info.failed = inner.failed[s];
+    info.dropped = inner.dropped[s];
+    info
+}
+
+/// The streams `k` writes, listed: its own from its state, the `shared`
+/// ones it declares from their cell, then the `shared` input streams of
+/// the scopes around it that it may append to, from theirs.
 pub(crate) fn streams(k: &(impl Kernel + ?Sized)) -> Vec<StreamInfo> {
-    let Some(state) = crate::kernel::KernelInternals::streams_ref(k, SEAL) else {
-        return Vec::new();
-    };
-    state
-        .defs
-        .streams
-        .iter()
-        .zip(&state.streams)
-        .map(|(def, data)| StreamInfo {
-            name: def.name.clone(),
-            members: def
-                .columns
-                .iter()
-                .map(|c| (c.member.clone(), c.ty))
-                .collect(),
-            keep: def.keep,
-            product: def.producer.is_some(),
-            count: data.count,
-            ended: data.ended,
-        })
-        .collect()
+    let mut out: Vec<StreamInfo> = Vec::new();
+    if let Some(state) = view(k) {
+        let cell = state.cell.as_ref().map(|c| c.lock());
+        for (s, def) in state.defs.streams.iter().enumerate() {
+            out.push(match (&cell, def.shared) {
+                (Some(inner), true) => cell_info(def, inner, s),
+                _ => info_of(def, &state.data.streams[s]),
+            });
+        }
+    }
+    for entry in k.cells_in_scope() {
+        let Some(name) = entry.name.strip_prefix("__stream_count_") else {
+            continue;
+        };
+        if out.iter().any(|i| i.name == name) {
+            continue;
+        }
+        let Some(cell) = entry.cell.stream_cell() else {
+            continue;
+        };
+        if let Some(s) = cell.defs.index_of(name) {
+            let inner = cell.lock();
+            out.push(cell_info(&cell.defs.streams[s], &inner, s));
+        }
+    }
+    out
 }
 
 /// Whether `input` is a slot a stream of `k` owns.
 pub(crate) fn owns(k: &(impl Kernel + ?Sized), input: &str) -> bool {
-    crate::kernel::KernelInternals::streams_ref(k, SEAL).is_some_and(|s| s.defs.owns(input))
+    view(k).is_some_and(|s| s.defs.owns(input))
 }
 
-fn resolve(k: &(impl Kernel + ?Sized), name: &str) -> Result<usize, WriteError> {
-    let Some(state) = crate::kernel::KernelInternals::streams_ref(k, SEAL) else {
-        return Err(refused(name, StreamRefusal::Unknown { known: Vec::new() }));
-    };
-    state.defs.index_of(name).ok_or_else(|| {
-        refused(
+/// The slots the streams of `k` own, by name: what a binder never binds
+/// to a cell of a scope around `k`, as it binds no name `k` declares
+/// itself.
+pub(crate) fn owned_inputs(k: &(impl Kernel + ?Sized)) -> Vec<String> {
+    view(k).map_or_else(Vec::new, |s| {
+        s.defs
+            .owned_inputs()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// Where a write of the stream `name` goes, as `k` resolves it.
+enum Target {
+    /// A stream of `k`'s own, by its index.
+    Own(usize),
+    /// A `shared` stream `k` declares and owns.
+    Cell(Arc<StreamCell>, usize),
+    /// A `shared` stream `k` writes as a writer through the outbox it
+    /// already holds, by its index among `k`'s outboxes.
+    Outbox(usize),
+    /// A `shared` stream `k` writes as a writer and holds no outbox for
+    /// yet: a fork's of its scope's, or one of a scope around `k`.
+    Writer(Arc<StreamCell>, usize),
+    /// A distributed stream `k` holds an instance of, by its index among
+    /// `k`'s instances.
+    Instance(usize),
+}
+
+/// The anchor slot of a `shared` stream named `name`: the cell a kernel
+/// built under its scope finds it by, among the cells in its scope.
+fn anchor_name(name: &str) -> String {
+    format!("__stream_count_{name}")
+}
+
+/// Resolve the stream `name` on `k`: a stream of its own program, or a
+/// `shared` stream of a scope around it, found by its count's cell
+/// among the cells in `k`'s scope.
+fn resolve(k: &(impl Kernel + ?Sized), name: &str) -> Result<Target, WriteError> {
+    if let Some(state) = view(k) {
+        let own = state.defs.index_of(name);
+        if let Some(index) = own
+            && (!state.defs.streams[index].shared || state.cell.is_none())
+        {
+            return Ok(Target::Own(index));
+        }
+        if let Some(at) = state
+            .instances
+            .iter()
+            .position(|i| i.cell.defs.streams[i.stream].name == name)
+        {
+            return Ok(Target::Instance(at));
+        }
+        // A writer's outbox, found with no reference taken to the shared
+        // cell: an append of a writer touches its own state alone.
+        if let Some(at) = state
+            .outboxes
+            .iter()
+            .position(|o| o.cell.defs.streams[o.stream].name == name)
+        {
+            return Ok(Target::Outbox(at));
+        }
+        if let (Some(index), Some(cell)) = (own, &state.cell) {
+            return Ok(if state.owner {
+                Target::Cell(cell.clone(), index)
+            } else {
+                Target::Writer(cell.clone(), index)
+            });
+        }
+    }
+    let anchor = anchor_name(name);
+    for entry in k.cells_in_scope() {
+        if entry.name != anchor {
+            continue;
+        }
+        if let Some(cell) = entry.cell.stream_cell()
+            && let Some(index) = cell.defs.index_of(name)
+        {
+            return Ok(Target::Writer(cell, index));
+        }
+    }
+    let known = view(k).map_or_else(Vec::new, |s| s.defs.names());
+    Err(refused(name, StreamRefusal::Unknown { known }))
+}
+
+/// The lists of one batch, one per member of `def` in member order,
+/// from the host's `columns` by member name, or a refusal naming what
+/// does not fit.
+fn columns_for(
+    name: &str,
+    def: &StreamDef,
+    columns: &[(&str, Value)],
+) -> Result<Vec<Vec<Value>>, WriteError> {
+    if def.producer.is_some() {
+        return Err(refused(
             name,
-            StreamRefusal::Unknown {
-                known: state.defs.names(),
+            StreamRefusal::NotClosable {
+                reason: "it is the product stream of a segmented fold, which its segments \
+                         fill; append to the stream the fold reads"
+                    .into(),
             },
-        )
-    })
+        ));
+    }
+    let mut lists: Vec<Vec<Value>> = Vec::with_capacity(def.columns.len());
+    for column in &def.columns {
+        let given = columns
+            .iter()
+            .find(|(m, _)| *m == column.member || (def.columns.len() == 1 && m.is_empty()));
+        let Some((_, value)) = given else {
+            return Err(refused(
+                name,
+                StreamRefusal::Columns {
+                    reason: format!("the write has no list for its member `{}`", column.member),
+                },
+            ));
+        };
+        let Some(values) = elements_of(value, column.ty) else {
+            let what = if column.member.is_empty() {
+                "its elements".to_string()
+            } else {
+                format!("its member `{}`", column.member)
+            };
+            return Err(refused(
+                name,
+                StreamRefusal::Columns {
+                    reason: format!(
+                        "{what} are of type {}, and the write gives {}; give a {} or one {}",
+                        column.ty,
+                        value
+                            .port_type()
+                            .map_or("no value".to_string(), |t| t.to_string()),
+                        list_of(column.ty).map_or("list".into(), |t| t.to_string()),
+                        column.ty
+                    ),
+                },
+            ));
+        };
+        lists.push(values);
+    }
+    for (m, _) in columns.iter() {
+        if !def
+            .columns
+            .iter()
+            .any(|c| c.member == *m || (def.columns.len() == 1 && m.is_empty()))
+        {
+            return Err(refused(
+                name,
+                StreamRefusal::Columns {
+                    reason: format!(
+                        "it has no member `{m}`; its members are {:?}",
+                        def.columns.iter().map(|c| &c.member).collect::<Vec<_>>()
+                    ),
+                },
+            ));
+        }
+    }
+    if lists.windows(2).any(|w| w[0].len() != w[1].len()) {
+        return Err(refused(
+            name,
+            StreamRefusal::Columns {
+                reason: "the write's member lists are of unequal lengths".into(),
+            },
+        ));
+    }
+    Ok(lists)
 }
 
-/// A stream of a kernel, resolved once by its name
-/// ([`Kernel::stream_ref`]), which the `_at` writes take
-/// ([`Kernel::append_at`], [`Kernel::append_columns_at`],
-/// [`Kernel::close_segment_at`], [`Kernel::end_stream_at`],
-/// carried_folds.md §5.5).
-///
-/// A reference describes a stream of the kernel that resolved it and
-/// carries that kernel's program's identity ([`crate::ProgramId`]): it
-/// writes on every kernel of the program, a fork or another kernel
-/// created from it, and a write through it on a kernel of another
-/// program is refused ([`StreamRefusal::OtherProgram`]) and writes
-/// nothing. Only a kernel makes one: it has no public constructor and
-/// no public field.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct StreamRef {
-    index: u32,
-    program: crate::kernel::ProgramId,
-    name: Arc<str>,
-    product: bool,
-}
-
-impl StreamRef {
-    /// The stream's name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Whether it is the product stream of a segmented fold, which the
-    /// host closes and never appends to.
-    pub fn is_product(&self) -> bool {
-        self.product
-    }
-
-    /// The identity of the program of the kernel that resolved it.
-    pub fn program_id(&self) -> crate::kernel::ProgramId {
-        self.program
-    }
-}
-
-/// The reference to the stream `name` of `k`.
-pub(crate) fn stream_ref(k: &(impl Kernel + ?Sized), name: &str) -> Result<StreamRef, WriteError> {
-    let index = resolve(k, name)?;
-    let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
-    let def = &state.defs.streams[index];
-    Ok(StreamRef {
-        index: index as u32,
-        program: k.program_id(),
-        name: Arc::from(def.name.as_str()),
-        product: def.producer.is_some(),
-    })
-}
-
-/// The stream `r` names on `k`, refused when `r` was resolved on a
-/// kernel of another program.
-fn resolve_ref(k: &(impl Kernel + ?Sized), r: &StreamRef) -> Result<usize, WriteError> {
-    if r.program != k.program_id() {
-        return Err(refused(&r.name, StreamRefusal::OtherProgram));
-    }
-    Ok(r.index as usize)
+/// One batch of an append to a `shared` stream: the stream's cell, the
+/// stream, its lists, and whether the appending kernel declares the
+/// stream, so writes the cell directly.
+struct SharedBatch {
+    cell: Arc<StreamCell>,
+    stream: usize,
+    lists: Vec<Vec<Value>>,
+    direct: bool,
 }
 
 /// Append `columns`, one list per member by name (`""` for a stream of
-/// one value), to the stream `name`, as one write.
+/// one value), to each stream of `batches`, as one write.
+///
+/// A batch over streams of `k`'s own is one write of its state. A batch
+/// over a `shared` stream `k` declares is one write of the stream's
+/// cell; one over a `shared` stream `k` writes as a writer goes to its
+/// outbox, which the next commit or `k`'s drop publishes. One call
+/// writes one of these, never two.
 pub(crate) fn append(
     k: &mut (impl Kernel + ?Sized),
     batches: &[(&str, &[(&str, Value)])],
 ) -> Result<(), WriteError> {
-    let mut indices = Vec::with_capacity(batches.len());
-    for (name, _) in batches {
-        indices.push(resolve(k, name)?);
-    }
-    append_resolved(
-        k,
-        &indices
-            .iter()
-            .zip(batches)
-            .map(|(&i, (_, columns))| (i, *columns))
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// [`append`] to the stream `r` names.
-pub(crate) fn append_at(
-    k: &mut (impl Kernel + ?Sized),
-    r: &StreamRef,
-    columns: &[(&str, Value)],
-) -> Result<(), WriteError> {
-    let index = resolve_ref(k, r)?;
-    append_resolved(k, &[(index, columns)])
-}
-
-/// Append each batch `(stream, columns)` to the stream of that index, as
-/// one write.
-fn append_resolved(
-    k: &mut (impl Kernel + ?Sized),
-    batches: &[(usize, &[(&str, Value)])],
-) -> Result<(), WriteError> {
-    let mut resolved = Vec::with_capacity(batches.len());
+    // A distributed stream's instance folds the batch at once.
+    if let [(name, columns)] = batches
+        && let Target::Instance(at) = resolve(k, name)?
     {
-        let Some(state) = crate::kernel::KernelInternals::streams_ref(k, SEAL) else {
-            return Err(refused("", StreamRefusal::Unknown { known: Vec::new() }));
-        };
-        for &(index, columns) in batches {
-            let def = &state.defs.streams[index];
-            let name = def.name.as_str();
-            if def.producer.is_some() {
+        let engine = k.engine();
+        let mut state = take(k).expect("an instance is held in the state");
+        let instance = &mut state.instances[at];
+        let result = columns_for(name, &instance.cell.defs.streams[instance.stream], columns)
+            .and_then(|lists| instance.append(&lists, engine));
+        put_back(k, state);
+        return result;
+    }
+    // The common write of a writer: one stream, whose outbox it holds.
+    if let [(name, columns)] = batches
+        && let Target::Outbox(at) = resolve(k, name)?
+    {
+        let mut state = take(k).expect("an outbox is held in the state");
+        let outbox = &mut state.outboxes[at];
+        let result = columns_for(name, &outbox.cell.defs.streams[outbox.stream], columns)
+            .map(|lists| outbox.push(lists));
+        put_back(k, state);
+        return result;
+    }
+    let mut own = Vec::new();
+    let mut shared: Vec<SharedBatch> = Vec::new();
+    for (name, columns) in batches {
+        match resolve(k, name)? {
+            Target::Instance(_) => {
                 return Err(refused(
                     name,
                     StreamRefusal::NotClosable {
-                        reason: "it is the product stream of a segmented fold, which its segments \
-                                 fill; append to the stream the fold reads"
+                        reason: "it is a distributed stream, which one write appends to alone"
                             .into(),
                     },
                 ));
             }
-            if state.streams[index].ended {
-                return Err(refused(name, StreamRefusal::Ended));
+            Target::Outbox(at) => {
+                let state = view(k).expect("an outbox is held in the state");
+                let outbox = &state.outboxes[at];
+                let lists = columns_for(name, &outbox.cell.defs.streams[outbox.stream], columns)?;
+                shared.push(SharedBatch {
+                    cell: outbox.cell.clone(),
+                    stream: outbox.stream,
+                    lists,
+                    direct: false,
+                });
             }
-            let mut lists: Vec<Vec<Value>> = Vec::with_capacity(def.columns.len());
-            for column in &def.columns {
-                let given = columns
-                    .iter()
-                    .find(|(m, _)| *m == column.member || (def.columns.len() == 1 && m.is_empty()));
-                let Some((_, value)) = given else {
-                    return Err(refused(
-                        name,
-                        StreamRefusal::Columns {
-                            reason: format!(
-                                "the write has no list for its member `{}`",
-                                column.member
-                            ),
-                        },
-                    ));
-                };
-                let Some(values) = elements_of(value, column.ty) else {
-                    let what = if column.member.is_empty() {
-                        "its elements".to_string()
-                    } else {
-                        format!("its member `{}`", column.member)
-                    };
-                    return Err(refused(
-                        name,
-                        StreamRefusal::Columns {
-                            reason: format!(
-                                "{what} are of type {}, and the write gives {}; give a {} or one {}",
-                                column.ty,
-                                value
-                                    .port_type()
-                                    .map_or("no value".to_string(), |t| t.to_string()),
-                                list_of(column.ty).map_or("list".into(), |t| t.to_string()),
-                                column.ty
-                            ),
-                        },
-                    ));
-                };
-                lists.push(values);
-            }
-            for (m, _) in columns.iter() {
-                if !def
-                    .columns
-                    .iter()
-                    .any(|c| c.member == *m || (def.columns.len() == 1 && m.is_empty()))
-                {
-                    return Err(refused(
-                        name,
-                        StreamRefusal::Columns {
-                            reason: format!(
-                                "it has no member `{m}`; its members are {:?}",
-                                def.columns.iter().map(|c| &c.member).collect::<Vec<_>>()
-                            ),
-                        },
-                    ));
+            Target::Own(index) => {
+                let state = view(k).expect("resolved to an own stream");
+                let def = &state.defs.streams[index];
+                let lists = columns_for(name, def, columns)?;
+                if state.data.streams[index].ended {
+                    return Err(refused(name, StreamRefusal::Ended));
                 }
+                own.push((index, lists));
             }
-            if lists.windows(2).any(|w| w[0].len() != w[1].len()) {
-                return Err(refused(
-                    name,
-                    StreamRefusal::Columns {
-                        reason: "the write's member lists are of unequal lengths".into(),
-                    },
-                ));
+            Target::Cell(cell, index) => {
+                let lists = columns_for(name, &cell.defs.streams[index], columns)?;
+                shared.push(SharedBatch {
+                    cell,
+                    stream: index,
+                    lists,
+                    direct: true,
+                });
             }
-            resolved.push((index, lists));
+            Target::Writer(cell, index) => {
+                let lists = columns_for(name, &cell.defs.streams[index], columns)?;
+                shared.push(SharedBatch {
+                    cell,
+                    stream: index,
+                    lists,
+                    direct: false,
+                });
+            }
         }
     }
-    write(k, Write::Append(resolved)).map(|_| ())
+    if !own.is_empty() && !shared.is_empty()
+        || shared
+            .windows(2)
+            .any(|w| !Arc::ptr_eq(&w[0].cell, &w[1].cell) || w[0].direct != w[1].direct)
+    {
+        let name = batches.first().map_or("", |b| b.0);
+        return Err(refused(
+            name,
+            StreamRefusal::NotClosable {
+                reason: "one write appends to streams of one kernel's state or of one `shared` \
+                         stream cell, and this one names both; append to each in a write of its \
+                         own"
+                .into(),
+            },
+        ));
+    }
+    if !own.is_empty() {
+        return write(k, Write::Append(own));
+    }
+    let Some((cell, direct)) = shared.first().map(|b| (b.cell.clone(), b.direct)) else {
+        return Ok(());
+    };
+    if direct {
+        let batches: Vec<(usize, Vec<Vec<Value>>)> =
+            shared.into_iter().map(|b| (b.stream, b.lists)).collect();
+        return cell.write(Write::Append(batches));
+    }
+    // A writer's append touches its own outbox alone: no lock, no atomic.
+    // Whether the stream has ended is the publish's to say.
+    let mut state = take(k).unwrap_or_else(|| Box::new(StreamsState::writer_only()));
+    // A first append to a distributed stream makes the kernel's instance
+    // of it, whose children publish to the scope (§3.12).
+    if let [b] = shared.as_slice()
+        && b.cell.defs.streams[b.stream].distributed
+    {
+        let SharedBatch {
+            cell,
+            stream,
+            lists,
+            ..
+        } = shared.into_iter().next().expect("one batch");
+        let mut instance = Instance::new(cell, stream, None, false);
+        let result = instance.append(&lists, k.engine());
+        state.instances.push(instance);
+        put_back(k, state);
+        return result;
+    }
+    for SharedBatch {
+        cell,
+        stream,
+        lists,
+        ..
+    } in shared
+    {
+        let at = match state
+            .outboxes
+            .iter()
+            .position(|o| Arc::ptr_eq(&o.cell, &cell) && o.stream == stream)
+        {
+            Some(at) => at,
+            None => {
+                state.outboxes.push(Outbox::new(cell, stream));
+                state.outboxes.len() - 1
+            }
+        };
+        state.outboxes[at].push(lists);
+    }
+    put_back(k, state);
+    Ok(())
 }
 
 /// Close the open segment of the product stream `name`, as one write.
 pub(crate) fn close_segment(k: &mut (impl Kernel + ?Sized), name: &str) -> Result<u64, WriteError> {
-    let index = resolve(k, name)?;
-    close_resolved(k, index)
-}
-
-/// [`close_segment`] of the stream `r` names.
-pub(crate) fn close_segment_at(
-    k: &mut (impl Kernel + ?Sized),
-    r: &StreamRef,
-) -> Result<u64, WriteError> {
-    let index = resolve_ref(k, r)?;
-    close_resolved(k, index)
-}
-
-/// Close the open segment of the product stream of that index.
-fn close_resolved(k: &mut (impl Kernel + ?Sized), index: usize) -> Result<u64, WriteError> {
-    let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
-    let name = state.defs.streams[index].name.as_str();
-    if state.defs.streams[index].producer.is_none() {
+    let (cell, index) = match resolve(k, name)? {
+        Target::Own(index) => (None, index),
+        Target::Cell(cell, index) => (Some(cell), index),
+        Target::Writer(..) | Target::Outbox(_) | Target::Instance(_) => {
+            return Err(refused(name, StreamRefusal::NotOwner));
+        }
+    };
+    let defs = match &cell {
+        Some(cell) => cell.defs.clone(),
+        None => view(k).expect("resolved").defs.clone(),
+    };
+    if defs.streams[index].producer.is_none() {
         return Err(refused(
             name,
             StreamRefusal::NotClosable {
@@ -792,81 +1193,94 @@ fn close_resolved(k: &mut (impl Kernel + ?Sized), index: usize) -> Result<u64, W
             },
         ));
     }
-    if state.streams[index].ended {
+    if let Some(cell) = cell {
+        cell.write(Write::Close(index))?;
+        return Ok(cell.lock().data.streams[index].count);
+    }
+    if view(k).expect("resolved").data.streams[index].ended {
         return Err(refused(name, StreamRefusal::Ended));
     }
     write(k, Write::Close(index))?;
-    let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
-    Ok(state.streams[index].count)
+    Ok(view(k).expect("resolved").data.streams[index].count)
 }
 
 /// End the input streams `names` (every input stream not yet ended,
-/// for `None`), as one write.
+/// for `None`), as one write. With `None`, the streams of `k`'s own
+/// end in one write and the `shared` streams `k` declares in another.
 pub(crate) fn end_stream(
     k: &mut (impl Kernel + ?Sized),
     name: Option<&str>,
 ) -> Result<(), WriteError> {
-    let index = match name {
-        Some(name) => Some(resolve(k, name)?),
-        None => None,
-    };
-    end_resolved(k, index)
-}
-
-/// [`end_stream`] of the stream `r` names.
-pub(crate) fn end_stream_at(
-    k: &mut (impl Kernel + ?Sized),
-    r: &StreamRef,
-) -> Result<(), WriteError> {
-    let index = resolve_ref(k, r)?;
-    end_resolved(k, Some(index))
-}
-
-/// End the input stream of that index (every input stream not yet
-/// ended, for `None`), as one write.
-fn end_resolved(k: &mut (impl Kernel + ?Sized), index: Option<usize>) -> Result<(), WriteError> {
-    let indices: Vec<usize> = match index {
-        Some(index) => {
-            let state = crate::kernel::KernelInternals::streams_ref(k, SEAL).expect("resolved");
-            let name = state.defs.streams[index].name.as_str();
-            if state.defs.streams[index].producer.is_some() {
-                return Err(refused(
-                    name,
-                    StreamRefusal::NotClosable {
-                        reason: "it is a product stream, which ends when the streams its fold \
-                                 reads end"
-                            .into(),
-                    },
-                ));
-            }
-            if state.streams[index].ended {
-                return Err(refused(name, StreamRefusal::Ended));
-            }
-            vec![index]
-        }
-        None => match crate::kernel::KernelInternals::streams_ref(k, SEAL) {
-            Some(state) => state
+    let Some(name) = name else {
+        let Some(state) = view(k) else {
+            return Ok(());
+        };
+        let open = |shared: bool, data: &[StreamData]| -> Vec<usize> {
+            state
                 .defs
                 .streams
                 .iter()
-                .zip(&state.streams)
+                .zip(data)
                 .enumerate()
-                .filter(|(_, (d, s))| d.producer.is_none() && !s.ended)
+                .filter(|(_, (d, s))| d.producer.is_none() && d.shared == shared && !s.ended)
                 .map(|(i, _)| i)
-                .collect(),
-            None => return Ok(()),
-        },
-    };
-    if indices.is_empty() {
+                .collect()
+        };
+        let own = open(false, &state.data.streams);
+        let cell = state.cell.clone().filter(|_| state.owner);
+        let shared = match &cell {
+            Some(cell) => open(true, &cell.lock().data.streams),
+            None => Vec::new(),
+        };
+        if !own.is_empty() {
+            write(k, Write::End(&own))?;
+        }
+        if let Some(cell) = cell
+            && !shared.is_empty()
+        {
+            cell.write(Write::End(&shared))?;
+        }
         return Ok(());
+    };
+    let (cell, index) = match resolve(k, name)? {
+        Target::Own(index) => (None, index),
+        Target::Cell(cell, index) => (Some(cell), index),
+        Target::Writer(..) | Target::Outbox(_) | Target::Instance(_) => {
+            return Err(refused(name, StreamRefusal::NotOwner));
+        }
+    };
+    let defs = match &cell {
+        Some(cell) => cell.defs.clone(),
+        None => view(k).expect("resolved").defs.clone(),
+    };
+    if defs.streams[index].producer.is_some() {
+        return Err(refused(
+            name,
+            StreamRefusal::NotClosable {
+                reason: "it is a product stream, which ends when the streams its fold \
+                         reads end"
+                    .into(),
+            },
+        ));
     }
-    write(k, Write::End(&indices)).map(|_| ())
+    match cell {
+        Some(cell) => cell.write(Write::End(&[index])),
+        None => {
+            if view(k).expect("resolved").data.streams[index].ended {
+                return Err(refused(name, StreamRefusal::Ended));
+            }
+            write(k, Write::End(&[index]))
+        }
+    }
 }
 
-/// Seed every carry not yet seeded, and with `restart` every carry
-/// whose start or filled arguments read a `const`, from its starting
-/// accumulator, and put its slots: what initialization does
-/// (carried_folds.md §5.1).
+/// Seed every carry of `k`'s own not yet seeded, and with `restart`
+/// every carry whose start or filled arguments read a `const`, from its
+/// starting accumulator, and put its slots: what initialization does
+/// (carried_folds.md §5.1). The kernel that declares a `shared` stream
+/// gives its cell the constants its carries read, and seeds and
+/// restarts those carries there, once the cell holds a contribution
+/// that waited for it.
 pub(crate) fn seed(k: &mut (impl Kernel + ?Sized), restart: bool) -> Result<(), WriteError> {
     let Some(mut state) = take(k) else {
         return Ok(());
@@ -874,15 +1288,18 @@ pub(crate) fn seed(k: &mut (impl Kernel + ?Sized), restart: bool) -> Result<(), 
     let defs = state.defs.clone();
     let mut seeded = Vec::new();
     for (c, def) in defs.carries.iter().enumerate() {
-        if state.carries[c].acc.is_some() && !(restart && def.reads_const) {
+        if defs.carry_shared(c) {
+            continue;
+        }
+        if state.data.carries[c].acc.is_some() && !(restart && def.reads_const) {
             continue;
         }
         let init: Vec<Value> = def.init_outputs.iter().map(|o| pull_named(k, o)).collect();
-        let data = &mut state.carries[c];
+        let data = &mut state.data.carries[c];
         if data.acc.is_some() {
             // A restart folds the elements appended from now on.
             data.folded = match def.sources.first() {
-                Some(&(s, _)) => state.streams[s].count,
+                Some(&(s, _)) => state.data.streams[s].count,
                 None => 0,
             };
         }
@@ -895,43 +1312,313 @@ pub(crate) fn seed(k: &mut (impl Kernel + ?Sized), restart: bool) -> Result<(), 
     }
     let writes: Vec<(String, Value)> = seeded
         .iter()
-        .flat_map(|&c| acc_writes(&defs.carries[c], &state.carries[c]))
+        .flat_map(|&c| acc_writes(&defs.carries[c], &state.data.carries[c]))
         .collect();
+    let cell = state.cell.clone().filter(|_| state.owner);
     put_back(k, state);
     for (name, value) in writes {
         put_named(k, &name, value)?;
     }
+    if let Some(cell) = cell {
+        let consts = capture_consts(k, &defs);
+        cell.seed(consts, restart)?;
+    }
     Ok(())
 }
 
-/// Empty every stream and seed every carry again: `reset_inputs`, after
-/// it put every default.
+/// The constants the `shared` carries of `defs` read, pulled from `k`,
+/// the kernel that declares them.
+fn capture_consts(k: &mut (impl Kernel + ?Sized), defs: &StreamDefs) -> HashMap<String, Value> {
+    let mut consts = HashMap::new();
+    for (c, def) in defs.carries.iter().enumerate() {
+        if !defs.carry_shared(c) {
+            continue;
+        }
+        for name in def.constant_outputs() {
+            if !consts.contains_key(name) {
+                let value = pull_named(k, name);
+                consts.insert(name.clone(), value);
+            }
+        }
+    }
+    consts
+}
+
+/// Make the cell of the `shared` streams `k`'s program declares, over
+/// the cells `k`'s slots for them are bound to, and make `k` the kernel
+/// that declares them: what a kernel made from the program starts with,
+/// as it starts with `shared` cells of its own. With `capture`, the
+/// cell takes its constants from `k` now and seeds its carries, as a
+/// built kernel's initialization would; otherwise `k`'s initialization
+/// does that ([`seed`]). Nothing for a program with no `shared` stream.
+pub(crate) fn own_cell(k: &mut (impl Kernel + ?Sized), capture: bool) {
+    let Some(state) = view(k) else {
+        return;
+    };
+    if !state.defs.has_shared() {
+        return;
+    }
+    let defs = state.defs.clone();
+    let cell_of = |name: &str| -> Option<SharedCell> {
+        let index = crate::kernel::KernelInternals::input_index(k, SEAL, name)?;
+        crate::kernel::KernelInternals::input_cell_at(k, SEAL, index)
+    };
+    let mut streams = Vec::with_capacity(defs.streams.len());
+    for def in &defs.streams {
+        if !def.shared {
+            streams.push(None);
+            continue;
+        }
+        let kept: Option<Vec<SharedCell>> =
+            def.columns.iter().map(|c| cell_of(&c.kept_input)).collect();
+        let members = (|| {
+            Some(StreamMembers {
+                kept: kept?,
+                count: cell_of(&def.count_input)?,
+                ended: cell_of(&def.ended_input)?,
+                dropped: match &def.dropped_input {
+                    Some(d) => Some(cell_of(d)?),
+                    None => None,
+                },
+            })
+        })();
+        let Some(members) = members else {
+            debug_assert!(false, "a shared stream's slots are bound to cells");
+            return;
+        };
+        streams.push(Some(members));
+    }
+    let mut carries = Vec::with_capacity(defs.carries.len());
+    for (c, def) in defs.carries.iter().enumerate() {
+        if !defs.carry_shared(c) {
+            carries.push(None);
+            continue;
+        }
+        let Some(acc) = def
+            .acc_inputs
+            .iter()
+            .map(|a| cell_of(a))
+            .collect::<Option<Vec<_>>>()
+        else {
+            debug_assert!(false, "a shared carry's slots are bound to cells");
+            return;
+        };
+        carries.push(Some(acc));
+    }
+    let engine = k.engine();
+    let cell = StreamCell::new(defs.clone(), engine, streams, carries);
+    let mut state = take(k).expect("viewed above");
+    state.cell = Some(cell.clone());
+    state.owner = true;
+    put_back(k, state);
+    if capture {
+        let consts = capture_consts(k, &defs);
+        // A seed of a new cell writes only its own carries' slots, which
+        // the program's constants fill; a failure is the next write's.
+        let _ = cell.seed(consts, false);
+    }
+}
+
+/// Empty every stream of `k`'s own and seed every carry again:
+/// `reset_inputs`, after it put every default. A `shared` stream is a
+/// register of the scope, which `reset_inputs` leaves as it leaves
+/// every slot bound to a cell.
 pub(crate) fn after_reset(k: &mut (impl Kernel + ?Sized)) {
     let Some(mut state) = take(k) else {
         return;
     };
     state.clear();
     put_back(k, state);
-    let _ = seed(k, false);
+    let _ = seed_own(k);
+}
+
+/// [`seed`] of the carries of `k`'s own alone.
+fn seed_own(k: &mut (impl Kernel + ?Sized)) -> Result<(), WriteError> {
+    let Some(mut state) = take(k) else {
+        return Ok(());
+    };
+    let owner = std::mem::replace(&mut state.owner, false);
+    put_back(k, state);
+    let result = seed(k, false);
+    if let Some(mut state) = take(k) {
+        state.owner = owner;
+        put_back(k, state);
+    }
+    result
+}
+
+/// Publish every outbox of `k` and apply what each published, as
+/// [`Kernel::commit_write_throughs`] does after its write-throughs
+/// (carried_folds.md §3.11.3): the first refusal is returned, naming the
+/// stream. A contribution to a stream that has ended is refused and
+/// left unpublished; one whose cascade fails is not applied.
+///
+/// [`Kernel::commit_write_throughs`]: crate::kernel::Kernel::commit_write_throughs
+pub(crate) fn commit(k: &mut (impl Kernel + ?Sized)) -> Result<(), WriteError> {
+    let Some(state) = view(k) else {
+        return Ok(());
+    };
+    if state.outboxes.iter().all(Outbox::is_empty) && state.instances.is_empty() {
+        return Ok(());
+    }
+    let engine = k.engine();
+    let mut state = take(k).expect("viewed above");
+    let mut first: Option<WriteError> = None;
+    for instance in &mut state.instances {
+        if let Some(e) = instance.commit(engine).into_iter().next() {
+            first.get_or_insert(e);
+        }
+    }
+    for outbox in &mut state.outboxes {
+        let cell = outbox.cell.clone();
+        match outbox.publish(Trigger::Commit) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => {
+                first.get_or_insert(e);
+                continue;
+            }
+        }
+        if let Some(e) = cell.apply_pending().into_iter().next() {
+            first.get_or_insert(e);
+        }
+    }
+    put_back(k, state);
+    match first {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Publish every outbox of `k` as its drop would, with no step run: what
+/// `ScopeKernel::release_child` does to the child it releases.
+pub(crate) fn release(k: &mut (impl Kernel + ?Sized)) {
+    if let Some(mut state) = take(k) {
+        for outbox in &mut state.outboxes {
+            let _ = outbox.publish(Trigger::Drop);
+        }
+        state.outboxes.clear();
+        for instance in &mut state.instances {
+            instance.release();
+        }
+        put_back(k, state);
+    }
 }
 
 /// The accumulator slots' writes of a carry: its leaves, or `None` on
 /// every leaf when one has no value, as `fold` answers.
 fn acc_writes(def: &CarryDef, data: &CarryData) -> Vec<(String, Value)> {
-    let acc = data.acc.clone().unwrap_or_default();
-    let none = acc.iter().any(|v| matches!(v, Value::None)) || acc.len() != def.acc_inputs.len();
-    def.acc_inputs
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let v = if none { Value::None } else { acc[i].clone() };
-            (name.clone(), v)
-        })
+    acc_values(def, data)
+        .into_iter()
+        .zip(&def.acc_inputs)
+        .map(|(v, name)| (name.clone(), v))
         .collect()
 }
 
-/// Run one write over a copy of the state, and commit and put it only
-/// when every carry succeeded.
+/// The values of a carry's accumulator slots.
+fn acc_values(def: &CarryDef, data: &CarryData) -> Vec<Value> {
+    let acc = data.acc.clone().unwrap_or_default();
+    let none = acc.iter().any(|v| matches!(v, Value::None)) || acc.len() != def.acc_inputs.len();
+    (0..def.acc_inputs.len())
+        .map(|i| if none { Value::None } else { acc[i].clone() })
+        .collect()
+}
+
+/// Run one write of `data` on a copy of its state, through `pull` for
+/// the constants a carry reads, and keep it only when every carry
+/// succeeded: on a failure the data is as before. Answers what the
+/// write reached.
+fn run(
+    defs: &Arc<StreamDefs>,
+    data: &mut Data,
+    op: Write<'_>,
+    pull: &mut dyn FnMut(&str) -> Value,
+    engine: crate::Engine,
+) -> Result<Touched, WriteError> {
+    // What a failing write restores: a write only appends to the kept
+    // columns, so each column's length, each stream's count and ended
+    // flag, and the carries' states, which are a few values each.
+    let saved_streams: Vec<(u64, bool, Vec<usize>)> = data
+        .streams
+        .iter()
+        .map(|d| (d.count, d.ended, d.kept.iter().map(Vec::len).collect()))
+        .collect();
+    let saved_carries = data.carries.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply(defs, data, pull, engine, op)
+    }));
+    let restore = |data: &mut Data| {
+        for (d, (count, ended, lens)) in data.streams.iter_mut().zip(&saved_streams) {
+            d.count = *count;
+            d.ended = *ended;
+            for (column, &len) in d.kept.iter_mut().zip(lens) {
+                column.truncate(len);
+            }
+        }
+    };
+    let touched = match outcome {
+        Ok(Ok(touched)) => touched,
+        Ok(Err(e)) => {
+            restore(data);
+            data.carries = saved_carries;
+            return Err(e);
+        }
+        Err(payload) => {
+            restore(data);
+            data.carries = saved_carries;
+            let name = defs
+                .streams
+                .first()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            return Err(refused(
+                &name,
+                StreamRefusal::Advance {
+                    reason: crate::kernel::panic_message(&payload),
+                },
+            ));
+        }
+    };
+    // Trim each stream to what it keeps, once a column holds twice that,
+    // so a trim moves each element once.
+    for (def, d) in defs.streams.iter().zip(data.streams.iter_mut()) {
+        for column in &mut d.kept {
+            if column.len() >= 2 * def.keep + 8 {
+                column.drain(..column.len() - def.keep);
+            }
+        }
+    }
+    Ok(touched)
+}
+
+/// The slots a write reached and the value each is put, by what owns
+/// it.
+fn owned_writes(defs: &StreamDefs, data: &Data, touched: &Touched) -> Vec<(Owned, Value)> {
+    let mut writes = Vec::new();
+    for (s, def) in defs.streams.iter().enumerate() {
+        if !touched.streams[s] {
+            continue;
+        }
+        let d = &data.streams[s];
+        for (col, (column, values)) in def.columns.iter().zip(&d.kept).enumerate() {
+            let lo = values.len().saturating_sub(def.keep);
+            writes.push((Owned::Kept(s, col), list_value(&values[lo..], column.ty)));
+        }
+        writes.push((Owned::Count(s), Value::U64(d.count)));
+        writes.push((Owned::Ended(s), Value::Bool(d.ended)));
+    }
+    for (c, def) in defs.carries.iter().enumerate() {
+        if touched.carries[c] {
+            for (j, v) in acc_values(def, &data.carries[c]).into_iter().enumerate() {
+                writes.push((Owned::Acc(c, j), v));
+            }
+        }
+    }
+    writes
+}
+
+/// Run one write over a copy of `k`'s own state, and commit and put it
+/// only when every carry succeeded.
 fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError> {
     let Some(mut state) = take(k) else {
         return Err(refused("", StreamRefusal::Unknown { known: Vec::new() }));
@@ -945,89 +1632,35 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
             }
         }
     }
-    // What a failing write restores: a write only appends to the kept
-    // columns, so each column's length, each stream's count and ended
-    // flag, and the carries' states, which are a few values each.
-    let saved_streams: Vec<(u64, bool, Vec<usize>)> = state
-        .streams
-        .iter()
-        .map(|d| (d.count, d.ended, d.kept.iter().map(Vec::len).collect()))
-        .collect();
-    let saved_carries = state.carries.clone();
     let engine = k.engine();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        apply(k, &mut state, engine, op)
-    }));
-    let restore = |state: &mut StreamsState| {
-        for (data, (count, ended, lens)) in state.streams.iter_mut().zip(&saved_streams) {
-            data.count = *count;
-            data.ended = *ended;
-            for (column, &len) in data.kept.iter_mut().zip(lens) {
-                column.truncate(len);
-            }
-        }
-    };
+    let defs = state.defs.clone();
+    let outcome = run(
+        &defs,
+        &mut state.data,
+        op,
+        &mut |name| pull_named(k, name),
+        engine,
+    );
     let touched = match outcome {
-        Ok(Ok(touched)) => touched,
-        Ok(Err(e)) => {
-            restore(&mut state);
-            state.carries = saved_carries;
+        Ok(touched) => touched,
+        Err(e) => {
             put_back(k, state);
             return Err(e);
         }
-        Err(payload) => {
-            restore(&mut state);
-            state.carries = saved_carries;
-            let name = state
-                .defs
-                .streams
-                .first()
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
-            put_back(k, state);
-            return Err(refused(
-                &name,
-                StreamRefusal::Advance {
-                    reason: crate::kernel::panic_message(&payload),
-                },
-            ));
-        }
     };
-    // Trim each stream to what it keeps, once a column holds twice that,
-    // so a trim moves each element once.
-    for (def, data) in state.defs.streams.iter().zip(state.streams.iter_mut()) {
-        for column in &mut data.kept {
-            if column.len() >= 2 * def.keep + 8 {
-                column.drain(..column.len() - def.keep);
-            }
-        }
-    }
-    let defs = state.defs.clone();
     let slots = state.slots.clone().expect("resolved above");
-    let mut writes: Vec<(usize, Value)> = Vec::new();
-    for (s, def) in defs.streams.iter().enumerate() {
-        if !touched.streams[s] {
-            continue;
-        }
-        let data = &state.streams[s];
-        for ((column, values), &at) in def.columns.iter().zip(&data.kept).zip(&slots.kept[s]) {
-            let lo = values.len().saturating_sub(def.keep);
-            writes.push((at, list_value(&values[lo..], column.ty)));
-        }
-        writes.push((slots.count[s], Value::U64(data.count)));
-        writes.push((slots.ended[s], Value::Bool(data.ended)));
-    }
-    for (c, def) in defs.carries.iter().enumerate() {
-        if touched.carries[c] {
-            let values = acc_writes(def, &state.carries[c]);
-            writes.extend(
-                slots.acc[c]
-                    .iter()
-                    .copied()
-                    .zip(values.into_iter().map(|(_, v)| v)),
-            );
-        }
-    }
+    let writes: Vec<(usize, Value)> = owned_writes(&defs, &state.data, &touched)
+        .into_iter()
+        .map(|(owned, v)| {
+            let at = match owned {
+                Owned::Kept(s, col) => slots.kept[s][col],
+                Owned::Count(s) => slots.count[s],
+                Owned::Ended(s) => slots.ended[s],
+                Owned::Acc(c, j) => slots.acc[c][j],
+            };
+            (at, v)
+        })
+        .collect();
     put_back(k, state);
     for (at, value) in writes {
         crate::kernel::KernelInternals::set_input_at(k, SEAL, at, value)?;
@@ -1035,15 +1668,15 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
     Ok(())
 }
 
-/// The write's effect on `state`: the new elements, every carry over
+/// The write's effect on `data`: the new elements, every carry over
 /// them in the cascade's order, the closes and the ends.
 fn apply(
-    k: &mut (impl Kernel + ?Sized),
-    state: &mut StreamsState,
+    defs: &Arc<StreamDefs>,
+    data: &mut Data,
+    pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
     op: Write<'_>,
 ) -> Result<Touched, WriteError> {
-    let defs = state.defs.clone();
     let mut touched = Touched {
         streams: vec![false; defs.streams.len()],
         carries: vec![false; defs.carries.len()],
@@ -1051,24 +1684,24 @@ fn apply(
     match op {
         Write::Append(batches) => {
             for (s, lists) in batches {
-                let data = &mut state.streams[s];
+                let d = &mut data.streams[s];
                 let added = lists.first().map_or(0, |l| l.len()) as u64;
-                for (column, values) in data.kept.iter_mut().zip(lists) {
+                for (column, values) in d.kept.iter_mut().zip(lists) {
                     column.extend(values);
                 }
-                data.count += added;
+                d.count += added;
                 touched.streams[s] = true;
             }
         }
         Write::Close(s) => {
             let c = defs.streams[s].producer.expect("a product stream");
-            close_open(state, &defs, c, s);
+            close_open(data, c, s);
             touched.streams[s] = true;
             touched.carries[c] = true;
         }
         Write::End(indices) => {
             for &s in indices {
-                state.streams[s].ended = true;
+                data.streams[s].ended = true;
                 touched.streams[s] = true;
             }
         }
@@ -1085,16 +1718,21 @@ fn apply(
             continue;
         }
         touched.carries[c] = true;
+        // A distributed stream's carries combine accumulators, never its
+        // elements (`StreamCell::run_distributed`); its end ends it alone.
+        if defs.streams[sources[0]].distributed {
+            continue;
+        }
         let available = sources
             .iter()
-            .map(|&s| state.streams[s].count)
+            .map(|&s| data.streams[s].count)
             .min()
             .unwrap_or(0);
-        let from = state.carries[c].folded;
+        let from = data.carries[c].folded;
         if available > from {
             // Every tuple from `from` must still be kept.
             for &s in &sources {
-                if state.streams[s].first_kept() > from {
+                if data.streams[s].first_kept() > from {
                     return Err(refused(
                         &defs.streams[s].name,
                         StreamRefusal::ZipBehind {
@@ -1103,31 +1741,27 @@ fn apply(
                     ));
                 }
             }
-            let cascade: Vec<Value> = def
-                .cascade_outputs
-                .iter()
-                .map(|o| pull_named(k, o))
-                .collect();
-            if state.carries[c].acc.is_none() {
-                let init: Vec<Value> = def.init_outputs.iter().map(|o| pull_named(k, o)).collect();
-                state.carries[c].acc = Some(init.clone());
-                state.carries[c].start = init;
+            let cascade: Vec<Value> = def.cascade_outputs.iter().map(|o| pull(o)).collect();
+            if data.carries[c].acc.is_none() {
+                let init: Vec<Value> = def.init_outputs.iter().map(|o| pull(o)).collect();
+                data.carries[c].acc = Some(init.clone());
+                data.carries[c].start = init;
             }
-            advance(k, state, &defs, c, from, available, &cascade, engine)?;
+            advance(data, defs, c, from, available, &cascade, pull, engine)?;
             if let CarryForm::Segmented { product, .. } = def.form {
                 touched.streams[product] = true;
             }
         }
         // The end: once every source has ended, a segmented carry
         // flushes its open segment, and its product stream ends.
-        let ended = sources.iter().all(|&s| state.streams[s].ended);
-        if ended && !state.carries[c].flushed {
-            state.carries[c].flushed = true;
+        let ended = sources.iter().all(|&s| data.streams[s].ended);
+        if ended && !data.carries[c].flushed {
+            data.carries[c].flushed = true;
             if let CarryForm::Segmented { product, .. } = def.form {
-                if state.carries[c].n > 0 {
-                    close_open(state, &defs, c, product);
+                if data.carries[c].n > 0 {
+                    close_open(data, c, product);
                 }
-                state.streams[product].ended = true;
+                data.streams[product].ended = true;
                 touched.streams[product] = true;
             }
         }
@@ -1137,11 +1771,11 @@ fn apply(
 
 /// Append the open segment's accumulator to the product stream `s` and
 /// start the next segment at the starting accumulator.
-fn close_open(state: &mut StreamsState, defs: &StreamDefs, c: usize, s: usize) {
-    let data = &mut state.carries[c];
-    let acc = data.acc.clone().unwrap_or_default();
+fn close_open(data: &mut Data, c: usize, s: usize) {
+    let carry = &mut data.carries[c];
+    let acc = carry.acc.clone().unwrap_or_default();
     let none = acc.iter().any(|v| matches!(v, Value::None));
-    let product = &mut state.streams[s];
+    let product = &mut data.streams[s];
     for (i, column) in product.kept.iter_mut().enumerate() {
         column.push(if none {
             Value::None
@@ -1150,15 +1784,14 @@ fn close_open(state: &mut StreamsState, defs: &StreamDefs, c: usize, s: usize) {
         });
     }
     product.count += 1;
-    let _ = defs;
-    data.acc = Some(data.start.clone());
-    data.n = 0;
-    data.first = None;
+    carry.acc = Some(carry.start.clone());
+    carry.n = 0;
+    carry.first = None;
 }
 
 /// The lists of the fold's reads, for the source tuples `positions`.
 fn read_lists(
-    state: &StreamsState,
+    data: &Data,
     defs: &StreamDefs,
     c: usize,
     positions: std::ops::Range<u64>,
@@ -1167,9 +1800,9 @@ fn read_lists(
     def.sources
         .iter()
         .map(|&(s, col)| {
-            let data = &state.streams[s];
-            let first = data.first_kept();
-            let column = &data.kept[col];
+            let d = &data.streams[s];
+            let first = d.first_kept();
+            let column = &d.kept[col];
             let lo = (positions.start - first) as usize;
             let hi = (positions.end - first) as usize;
             list_value(&column[lo..hi], defs.streams[s].columns[col].ty)
@@ -1194,82 +1827,59 @@ fn fold_into(
     *acc = out;
 }
 
+/// Fold the source tuples `from .. to` of carry `c` into its
+/// accumulator.
+fn fold_run(
+    data: &mut Data,
+    defs: &StreamDefs,
+    c: usize,
+    fold: &FoldProgram,
+    range: std::ops::Range<u64>,
+    cascade: &[Value],
+    engine: crate::Engine,
+) {
+    let reads = read_lists(data, defs, c, range);
+    let mut acc = data.carries[c].acc.take().unwrap_or_default();
+    fold_into(fold, &mut acc, reads, cascade, engine, &mut data.bodies);
+    data.carries[c].acc = Some(acc);
+}
+
 /// Advance carry `c` over its source tuples `from .. to`.
 #[allow(clippy::too_many_arguments)]
 fn advance(
-    k: &mut (impl Kernel + ?Sized),
-    state: &mut StreamsState,
+    data: &mut Data,
     defs: &StreamDefs,
     c: usize,
     from: u64,
     to: u64,
     cascade: &[Value],
+    pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
 ) -> Result<(), WriteError> {
     let def = &defs.carries[c];
     match &def.form {
-        CarryForm::Growing => {
-            let reads = read_lists(state, defs, c, from..to);
-            let mut acc = state.carries[c].acc.take().unwrap_or_default();
-            fold_into(
-                &def.fold,
-                &mut acc,
-                reads,
-                cascade,
-                engine,
-                &mut state.bodies,
-            );
-            state.carries[c].acc = Some(acc);
-        }
+        CarryForm::Growing => fold_run(data, defs, c, &def.fold, from..to, cascade, engine),
         CarryForm::Sliding { n, unstep } => {
             let n = *n as u64;
             match unstep {
                 None => {
                     // Re-fold the last `n` from the start: exact.
                     let lo = to.saturating_sub(n);
-                    let reads = read_lists(state, defs, c, lo..to);
-                    let mut acc = state.carries[c].start.clone();
-                    fold_into(
-                        &def.fold,
-                        &mut acc,
-                        reads,
-                        cascade,
-                        engine,
-                        &mut state.bodies,
-                    );
-                    state.carries[c].acc = Some(acc);
+                    data.carries[c].acc = Some(data.carries[c].start.clone());
+                    fold_run(data, defs, c, &def.fold, lo..to, cascade, engine);
                 }
                 Some(unstep) => {
                     for i in from..to {
-                        let mut acc = state.carries[c].acc.take().unwrap_or_default();
-                        let reads = read_lists(state, defs, c, i..i + 1);
-                        fold_into(
-                            &def.fold,
-                            &mut acc,
-                            reads,
-                            cascade,
-                            engine,
-                            &mut state.bodies,
-                        );
+                        fold_run(data, defs, c, &def.fold, i..i + 1, cascade, engine);
                         if i >= n {
-                            let reads = read_lists(state, defs, c, i - n..i - n + 1);
-                            fold_into(unstep, &mut acc, reads, cascade, engine, &mut state.bodies);
+                            fold_run(data, defs, c, unstep, i - n..i - n + 1, cascade, engine);
                         }
                         if (i + 1) % n == 0 {
                             // Re-anchor: the last `n`, folded from the start.
                             let lo = (i + 1).saturating_sub(n);
-                            let reads = read_lists(state, defs, c, lo..i + 1);
-                            acc = state.carries[c].start.clone();
-                            fold_into(
-                                &def.fold,
-                                &mut acc,
-                                reads,
-                                cascade,
-                                engine,
-                                &mut state.bodies,
-                            );
+                            data.carries[c].acc = Some(data.carries[c].start.clone());
+                            fold_run(data, defs, c, &def.fold, lo..i + 1, cascade, engine);
                         }
-                        state.carries[c].acc = Some(acc);
                     }
                 }
             }
@@ -1277,87 +1887,57 @@ fn advance(
         CarryForm::Segmented { product, split } => {
             let product = *product;
             let consts: Vec<Value> = match split {
-                Split::Program(p) => p.consts.iter().map(|o| pull_named(k, o)).collect(),
+                Split::Program(p) => p.consts.iter().map(|o| pull(o)).collect(),
                 Split::Constant(_) => Vec::new(),
             };
             let mut run_from = from;
             for i in from..to {
                 let closes = match split {
-                    Split::Constant(b) => *b && state.carries[c].prev.is_some(),
-                    Split::Program(p) => match &state.carries[c].prev {
+                    Split::Constant(b) => *b && data.carries[c].prev.is_some(),
+                    Split::Program(p) => match &data.carries[c].prev {
                         None => false,
-                        Some(_) => evaluate_split(p, state, c, i, engine, &consts)?,
+                        Some(_) => evaluate_split(p, data, defs, c, i, engine, &consts)?,
                     },
                 };
                 if closes {
                     // Fold the run before the boundary, then close.
                     if i > run_from {
-                        let reads = read_lists(state, defs, c, run_from..i);
-                        let mut acc = state.carries[c].acc.take().unwrap_or_default();
-                        fold_into(
-                            &def.fold,
-                            &mut acc,
-                            reads,
-                            cascade,
-                            engine,
-                            &mut state.bodies,
-                        );
-                        state.carries[c].acc = Some(acc);
+                        fold_run(data, defs, c, &def.fold, run_from..i, cascade, engine);
                     }
                     run_from = i;
-                    close_open(state, defs, c, product);
+                    close_open(data, c, product);
                 }
-                let tuple = tuple_of(state, defs, c, i);
-                let data = &mut state.carries[c];
-                if data.first.is_none() {
-                    data.first = Some(tuple.clone());
+                let tuple = tuple_of(data, defs, c, i);
+                let carry = &mut data.carries[c];
+                if carry.first.is_none() {
+                    carry.first = Some(tuple.clone());
                 }
-                data.n += 1;
-                data.prev = Some(tuple);
+                carry.n += 1;
+                carry.prev = Some(tuple);
                 // A split that reads the accumulator sees it after each
                 // element, so the run is folded one element at a time.
                 if matches!(split, Split::Program(p) if p.acc.is_some()) {
-                    let reads = read_lists(state, defs, c, i..i + 1);
-                    let mut acc = state.carries[c].acc.take().unwrap_or_default();
-                    fold_into(
-                        &def.fold,
-                        &mut acc,
-                        reads,
-                        cascade,
-                        engine,
-                        &mut state.bodies,
-                    );
-                    state.carries[c].acc = Some(acc);
+                    fold_run(data, defs, c, &def.fold, i..i + 1, cascade, engine);
                     run_from = i + 1;
                 }
             }
             if to > run_from {
-                let reads = read_lists(state, defs, c, run_from..to);
-                let mut acc = state.carries[c].acc.take().unwrap_or_default();
-                fold_into(
-                    &def.fold,
-                    &mut acc,
-                    reads,
-                    cascade,
-                    engine,
-                    &mut state.bodies,
-                );
-                state.carries[c].acc = Some(acc);
+                fold_run(data, defs, c, &def.fold, run_from..to, cascade, engine);
             }
         }
     }
-    state.carries[c].folded = to;
+    data.carries[c].folded = to;
     Ok(())
 }
 
 /// The carry's source tuple at `position`, per source column.
-fn tuple_of(state: &StreamsState, defs: &StreamDefs, c: usize, position: u64) -> Vec<Value> {
+fn tuple_of(data: &Data, defs: &StreamDefs, c: usize, position: u64) -> Vec<Value> {
     defs.carries[c]
         .sources
         .iter()
         .map(|&(s, col)| {
-            let data = &state.streams[s];
-            data.kept[col][(position - data.first_kept()) as usize].clone()
+            let d = &data.streams[s];
+            d.kept[col][(position - d.first_kept()) as usize].clone()
         })
         .collect()
 }
@@ -1365,20 +1945,20 @@ fn tuple_of(state: &StreamsState, defs: &StreamDefs, c: usize, position: u64) ->
 /// Whether the split answers `true` for the element at `position`.
 fn evaluate_split(
     p: &SplitProgram,
-    state: &mut StreamsState,
+    data: &mut Data,
+    defs: &StreamDefs,
     c: usize,
     position: u64,
     engine: crate::Engine,
     consts: &[Value],
 ) -> Result<bool, WriteError> {
-    let defs = state.defs.clone();
-    let cur = tuple_of(state, &defs, c, position);
-    let data = state.carries[c].clone();
+    let cur = tuple_of(data, defs, c, position);
+    let carry = data.carries[c].clone();
     let program = p
         .body
         .program_on(engine)
         .unwrap_or_else(|_| p.interpreted.clone());
-    let answer = state.bodies.with_indexed(&program, engine, |kernel, _| {
+    let answer = data.bodies.with_indexed(&program, engine, |kernel, _| {
         let set = |kernel: &mut dyn Kernel, name: &str, v: Value| {
             if let Some(i) = crate::kernel::KernelInternals::input_index(kernel, SEAL, name) {
                 crate::kernel::KernelInternals::set_input_at(kernel, SEAL, i, v)
@@ -1388,24 +1968,24 @@ fn evaluate_split(
         for (name, v) in p.cur.iter().zip(&cur) {
             set(kernel, name, v.clone());
         }
-        if let (Some(names), Some(prev)) = (&p.prev, &data.prev) {
+        if let (Some(names), Some(prev)) = (&p.prev, &carry.prev) {
             for (name, v) in names.iter().zip(prev) {
                 set(kernel, name, v.clone());
             }
         }
         if let Some(names) = &p.first {
-            let first = data.first.clone().unwrap_or_else(|| cur.clone());
+            let first = carry.first.clone().unwrap_or_else(|| cur.clone());
             for (name, v) in names.iter().zip(first) {
                 set(kernel, name, v);
             }
         }
-        if let (Some(names), Some(acc)) = (&p.acc, &data.acc) {
+        if let (Some(names), Some(acc)) = (&p.acc, &carry.acc) {
             for (name, v) in names.iter().zip(acc) {
                 set(kernel, name, v.clone());
             }
         }
         if let Some(n) = &p.n {
-            set(kernel, n, Value::U64(data.n));
+            set(kernel, n, Value::U64(carry.n));
         }
         if let Some(pos) = &p.pos {
             set(kernel, pos, Value::U64(position));
@@ -1424,7 +2004,1167 @@ fn evaluate_split(
     Ok(matches!(answer, Value::Bool(true)))
 }
 
+/// A stream of a kernel, resolved once by its name
+/// ([`Kernel::stream_ref`]), which the `_at` writes take
+/// ([`Kernel::append_at`], [`Kernel::append_columns_at`],
+/// [`Kernel::close_segment_at`], [`Kernel::end_stream_at`],
+/// carried_folds.md §5.5).
+///
+/// A reference describes a stream of the kernel that resolved it and
+/// carries that kernel's program's identity ([`crate::ProgramId`]): it
+/// writes on every kernel of the program, a fork or another kernel
+/// created from it, and a write through it on a kernel of another
+/// program is refused ([`StreamRefusal::OtherProgram`]) and writes
+/// nothing. Only a kernel makes one: it has no public constructor and
+/// no public field. A write through it takes the path a write by the
+/// stream's name takes, so on a `shared` stream it is the declaring
+/// kernel's write or a writer's append to its outbox, as the kernel is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StreamRef {
+    /// The stream's index among its program's streams.
+    index: u32,
+    program: crate::kernel::ProgramId,
+    name: Arc<str>,
+    product: bool,
+}
+
+impl StreamRef {
+    /// The stream's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether it is the product stream of a segmented fold, which the
+    /// host closes and never appends to.
+    pub fn is_product(&self) -> bool {
+        self.product
+    }
+
+    /// The identity of the program of the kernel that resolved it.
+    pub fn program_id(&self) -> crate::kernel::ProgramId {
+        self.program
+    }
+}
+
+/// The reference to the stream `name` of `k`'s own program.
+pub(crate) fn stream_ref(k: &(impl Kernel + ?Sized), name: &str) -> Result<StreamRef, WriteError> {
+    let Some(state) = view(k) else {
+        return Err(refused(name, StreamRefusal::Unknown { known: Vec::new() }));
+    };
+    let Some(index) = state.defs.index_of(name) else {
+        return Err(refused(
+            name,
+            StreamRefusal::Unknown {
+                known: state.defs.names(),
+            },
+        ));
+    };
+    let def = &state.defs.streams[index];
+    Ok(StreamRef {
+        index: index as u32,
+        program: k.program_id(),
+        name: Arc::from(def.name.as_str()),
+        product: def.producer.is_some(),
+    })
+}
+
+/// Refuse `r` on `k` when it was resolved on a kernel of another
+/// program.
+fn check_ref(k: &(impl Kernel + ?Sized), r: &StreamRef) -> Result<(), WriteError> {
+    if r.program != k.program_id() {
+        return Err(refused(&r.name, StreamRefusal::OtherProgram));
+    }
+    debug_assert!(
+        view(k).is_some_and(|s| s.defs.index_of(&r.name) == Some(r.index as usize)),
+        "a reference of this program names its stream at its index"
+    );
+    Ok(())
+}
+
+/// [`append`] to the stream `r` names.
+pub(crate) fn append_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+    columns: &[(&str, Value)],
+) -> Result<(), WriteError> {
+    check_ref(k, r)?;
+    append(k, &[(&r.name, columns)])
+}
+
+/// [`close_segment`] of the stream `r` names.
+pub(crate) fn close_segment_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+) -> Result<u64, WriteError> {
+    check_ref(k, r)?;
+    close_segment(k, &r.name)
+}
+
+/// [`end_stream`] of the stream `r` names.
+pub(crate) fn end_stream_at(
+    k: &mut (impl Kernel + ?Sized),
+    r: &StreamRef,
+) -> Result<(), WriteError> {
+    check_ref(k, r)?;
+    end_stream(k, Some(&r.name))
+}
+
 /// The refusal of a host write to a slot a stream owns.
 pub(crate) fn owned_slot(name: &str) -> WriteError {
     refused(name, StreamRefusal::OwnedSlot)
+}
+
+// ── The cell of a scope's `shared` streams ──────────────────────────
+
+/// The cells a `shared` stream's slots are bound to, which its cell
+/// publishes.
+struct StreamMembers {
+    kept: Vec<SharedCell>,
+    count: SharedCell,
+    ended: SharedCell,
+    dropped: Option<SharedCell>,
+}
+
+/// One contribution of one `shared` stream.
+struct Contribution {
+    stream: usize,
+    body: Body,
+}
+
+/// What a contribution holds.
+enum Body {
+    /// A writer's appends, one list per member.
+    Elements(Vec<Vec<Value>>),
+    /// An instance's accumulation of a distributed stream since its last
+    /// publish: how many elements, and per carry over the stream, in
+    /// cascade order, its accumulator.
+    Accs { count: u64, accs: Vec<Vec<Value>> },
+}
+
+/// What a [`StreamCell`] holds under its lock.
+struct CellInner {
+    /// The state of the `shared` streams and their carries (the data of
+    /// every other stream of the program is unused here).
+    data: Data,
+    /// The constants the carries read, taken from the kernel that
+    /// declares the streams; `None` until it gave them, and every
+    /// contribution waits for them.
+    consts: Option<HashMap<String, Value>>,
+    /// Contributions published and not yet applied, in publish order.
+    inbox: Vec<Contribution>,
+    /// Per stream, the contributions applied, each one write.
+    applied: Vec<u64>,
+    /// Per stream, the contributions that failed when applied.
+    failed: Vec<u64>,
+    /// Per stream, the contributions a drop published after the end,
+    /// discarded.
+    dropped: Vec<u64>,
+}
+
+/// The register of a scope's `shared` streams (carried_folds.md §3.11):
+/// their state, their carries' state, and the contributions published
+/// to them and not yet applied, behind one lock.
+///
+/// The definitions are the declaring program's, behind its `Arc`, and
+/// the cell keeps the body kernels its carries run in, so any kernel
+/// attached to it applies a contribution, on the engine of the kernel
+/// that made the cell. The slots the streams and carries own are bound,
+/// in every kernel of the scope, to `shared` cells the stream cell
+/// publishes after each write: a read of a shared stream is a read of
+/// those cells, through the revision check every engine makes for a
+/// `shared` register, and costs what such a read costs.
+pub(crate) struct StreamCell {
+    defs: Arc<StreamDefs>,
+    engine: crate::Engine,
+    /// Whether the inbox holds a contribution: read without the lock by
+    /// a member cell's read ([`SharedCell::settle`]), which applies the
+    /// inbox when it is set.
+    pending: Arc<AtomicBool>,
+    streams: Vec<Option<StreamMembers>>,
+    carries: Vec<Option<Vec<SharedCell>>>,
+    inner: Mutex<CellInner>,
+}
+
+impl std::fmt::Debug for StreamCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamCell")
+            .field("streams", &self.defs.names())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a member cell reaches its stream cell: the pending flag, read
+/// with no lock, and the cell itself, which no member cell keeps alive.
+pub(crate) struct StreamLink {
+    pending: Arc<AtomicBool>,
+    cell: Weak<StreamCell>,
+}
+
+impl StreamLink {
+    /// Whether a contribution waits in the inbox.
+    #[inline]
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// The stream cell, while any kernel holds it.
+    pub(crate) fn cell(&self) -> Option<Arc<StreamCell>> {
+        self.cell.upgrade()
+    }
+}
+
+/// What triggers a publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// A commit, which reports a refusal.
+    Commit,
+    /// A drop, or a release, which has nowhere to report one.
+    Drop,
+}
+
+impl StreamCell {
+    /// The cell over `streams`' and `carries`' member cells, each linked
+    /// back to it.
+    fn new(
+        defs: Arc<StreamDefs>,
+        engine: crate::Engine,
+        streams: Vec<Option<StreamMembers>>,
+        carries: Vec<Option<Vec<SharedCell>>>,
+    ) -> Arc<Self> {
+        let pending = Arc::new(AtomicBool::new(false));
+        let n = defs.streams.len();
+        let cell = Arc::new(StreamCell {
+            inner: Mutex::new(CellInner {
+                data: Data::new(&defs),
+                consts: None,
+                inbox: Vec::new(),
+                applied: vec![0; n],
+                failed: vec![0; n],
+                dropped: vec![0; n],
+            }),
+            defs,
+            engine,
+            pending: pending.clone(),
+            streams,
+            carries,
+        });
+        for member in cell.members() {
+            member.link_stream(StreamLink {
+                pending: pending.clone(),
+                cell: Arc::downgrade(&cell),
+            });
+        }
+        cell
+    }
+
+    /// Every member cell.
+    fn members(&self) -> impl Iterator<Item = &SharedCell> {
+        self.streams
+            .iter()
+            .flatten()
+            .flat_map(|m| {
+                m.kept
+                    .iter()
+                    .chain([&m.count, &m.ended])
+                    .chain(m.dropped.as_ref())
+            })
+            .chain(self.carries.iter().flatten().flatten())
+    }
+
+    /// The lock, recovered if a holder panicked: no holder leaves the
+    /// state half-written, since a write runs on a copy and restores it
+    /// on a failure (`run`).
+    fn lock(&self) -> MutexGuard<'_, CellInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The member cell of `owned`.
+    fn member(&self, owned: Owned) -> Option<&SharedCell> {
+        match owned {
+            Owned::Kept(s, col) => self.streams[s].as_ref().map(|m| &m.kept[col]),
+            Owned::Count(s) => self.streams[s].as_ref().map(|m| &m.count),
+            Owned::Ended(s) => self.streams[s].as_ref().map(|m| &m.ended),
+            Owned::Acc(c, j) => self.carries[c].as_ref().map(|a| &a[j]),
+        }
+    }
+
+    /// Publish `writes` to the member cells, each a put whatever it
+    /// holds.
+    fn publish_members(&self, writes: Vec<(Owned, Value)>) -> Result<(), WriteError> {
+        for (owned, value) in writes {
+            if let Some(cell) = self.member(owned) {
+                cell.publish(&self.defs.streams[0].name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `op` on the cell's state under `inner`, the lock held, and
+    /// publish what it reached.
+    fn run_locked(&self, inner: &mut CellInner, op: Write<'_>) -> Result<(), WriteError> {
+        let CellInner { data, consts, .. } = inner;
+        let consts = consts.as_ref();
+        let mut pull = |name: &str| {
+            consts
+                .and_then(|c| c.get(name).cloned())
+                .unwrap_or(Value::None)
+        };
+        let touched = run(&self.defs, data, op, &mut pull, self.engine)?;
+        self.publish_members(owned_writes(&self.defs, data, &touched))
+    }
+
+    /// Apply every contribution in the inbox, in publish order, each one
+    /// write; answers the refusals of those that failed, which were not
+    /// applied. Contributions wait while the declaring kernel has not
+    /// given the cell its constants.
+    fn apply_locked(&self, inner: &mut CellInner) -> Vec<WriteError> {
+        if inner.consts.is_none() {
+            return Vec::new();
+        }
+        let inbox = std::mem::take(&mut inner.inbox);
+        self.pending.store(false, Ordering::Release);
+        let mut failures = Vec::new();
+        for contribution in inbox {
+            let s = contribution.stream;
+            if inner.data.streams[s].ended {
+                // Published before the end and applied after it: the end
+                // applies the inbox first, so this is a contribution of a
+                // drop that raced it, discarded as one after the end.
+                inner.dropped[s] += 1;
+                continue;
+            }
+            let result = match contribution.body {
+                Body::Elements(columns) if self.defs.streams[s].distributed => {
+                    self.run_distributed(inner, s, Some(&columns), 0, &[])
+                }
+                Body::Elements(columns) => {
+                    self.run_locked(inner, Write::Append(vec![(s, columns)]))
+                }
+                Body::Accs { count, accs } => self.run_distributed(inner, s, None, count, &accs),
+            };
+            match result {
+                Ok(()) => inner.applied[s] += 1,
+                Err(e) => {
+                    inner.failed[s] += 1;
+                    failures.push(e);
+                }
+            }
+        }
+        failures
+    }
+
+    /// Apply the inbox ([`Self::apply_locked`]) under the lock.
+    pub(crate) fn apply_pending(&self) -> Vec<WriteError> {
+        let mut inner = self.lock();
+        self.apply_locked(&mut inner)
+    }
+
+    /// The declaring kernel's write: the inbox first, then `op`, all
+    /// under the lock. A refusal of `op` is returned; the inbox's
+    /// failures are recorded, as a reader's are.
+    fn write(&self, op: Write<'_>) -> Result<(), WriteError> {
+        let mut inner = self.lock();
+        let _ = self.apply_locked(&mut inner);
+        let written: Vec<usize> = match &op {
+            Write::Append(batches) => batches.iter().map(|(s, _)| *s).collect(),
+            Write::Close(s) => vec![*s],
+            Write::End(indices) => indices.to_vec(),
+        };
+        if let Some(&s) = written.iter().find(|&&s| inner.data.streams[s].ended) {
+            return Err(refused(&self.defs.streams[s].name, StreamRefusal::Ended));
+        }
+        // The declaring kernel's append to a distributed stream: its
+        // elements lifted and combined, as any instance's are.
+        if let Write::Append(batches) = &op
+            && let [(s, columns)] = batches.as_slice()
+            && self.defs.streams[*s].distributed
+        {
+            return self.run_distributed(&mut inner, *s, Some(columns), 0, &[]);
+        }
+        self.run_locked(&mut inner, op)
+    }
+
+    /// One write of the distributed stream `s` (§3.12) under the lock:
+    /// each carry over it combines `accs`, an instance's accumulators of
+    /// `count` elements, or with `raw` the accumulator of those elements,
+    /// lifted from its start; and the count rises. On a failure the state
+    /// is as before it.
+    fn run_distributed(
+        &self,
+        inner: &mut CellInner,
+        s: usize,
+        raw: Option<&[Vec<Value>]>,
+        count: u64,
+        accs: &[Vec<Value>],
+    ) -> Result<(), WriteError> {
+        let defs = self.defs.clone();
+        let carries = defs.carries_over(s);
+        let CellInner { data, consts, .. } = inner;
+        let consts = consts.as_ref();
+        let mut pull = |name: &str| {
+            consts
+                .and_then(|c| c.get(name).cloned())
+                .unwrap_or(Value::None)
+        };
+        let saved: Vec<CarryData> = carries.iter().map(|&c| data.carries[c].clone()).collect();
+        let saved_count = data.streams[s].count;
+        let engine = self.engine;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let added = match raw {
+                Some(columns) => columns.first().map_or(0, Vec::len) as u64,
+                None => count,
+            };
+            for (i, &c) in carries.iter().enumerate() {
+                let def = &defs.carries[c];
+                if data.carries[c].acc.is_none() {
+                    let init: Vec<Value> = def.init_outputs.iter().map(|o| pull(o)).collect();
+                    data.carries[c].acc = Some(init.clone());
+                    data.carries[c].start = init;
+                }
+                let delta = match raw {
+                    Some(columns) => {
+                        let mut d = data.carries[c].start.clone();
+                        lift_into(
+                            &defs,
+                            c,
+                            &mut d,
+                            columns,
+                            &mut pull,
+                            engine,
+                            &mut data.bodies,
+                        );
+                        d
+                    }
+                    None => accs[i].clone(),
+                };
+                let mut acc = data.carries[c].acc.take().unwrap_or_default();
+                combine_into(
+                    &defs,
+                    c,
+                    &mut acc,
+                    &delta,
+                    &mut pull,
+                    engine,
+                    &mut data.bodies,
+                );
+                data.carries[c].acc = Some(acc);
+            }
+            data.streams[s].count += added;
+        }));
+        if let Err(payload) = outcome {
+            for (&c, d) in carries.iter().zip(saved) {
+                data.carries[c] = d;
+            }
+            data.streams[s].count = saved_count;
+            return Err(refused(
+                &defs.streams[s].name,
+                StreamRefusal::Advance {
+                    reason: crate::kernel::panic_message(&payload),
+                },
+            ));
+        }
+        let mut touched = Touched {
+            streams: vec![false; defs.streams.len()],
+            carries: vec![false; defs.carries.len()],
+        };
+        touched.streams[s] = true;
+        for &c in &carries {
+            touched.carries[c] = true;
+        }
+        self.publish_members(owned_writes(&defs, data, &touched))
+    }
+
+    /// Take the declaring kernel's constants, and seed each carry not yet
+    /// seeded, or with `restart` each that reads a `const`, from its
+    /// start; then apply what waited for them.
+    fn seed(&self, consts: HashMap<String, Value>, restart: bool) -> Result<(), WriteError> {
+        let mut inner = self.lock();
+        let mut writes = Vec::new();
+        for (c, def) in self.defs.carries.iter().enumerate() {
+            if !self.defs.carry_shared(c) {
+                continue;
+            }
+            let carry = &inner.data.carries[c];
+            if carry.acc.is_some() && !(restart && def.reads_const) {
+                continue;
+            }
+            let init: Vec<Value> = def
+                .init_outputs
+                .iter()
+                .map(|o| consts.get(o).cloned().unwrap_or(Value::None))
+                .collect();
+            let folded = match def.sources.first() {
+                Some(&(s, _)) if carry.acc.is_some() => inner.data.streams[s].count,
+                _ => carry.folded,
+            };
+            let carry = &mut inner.data.carries[c];
+            carry.folded = folded;
+            carry.acc = Some(init.clone());
+            carry.start = init;
+            carry.prev = None;
+            carry.first = None;
+            carry.n = 0;
+            for (j, v) in acc_values(def, carry).into_iter().enumerate() {
+                writes.push((Owned::Acc(c, j), v));
+            }
+        }
+        inner.consts = Some(consts);
+        self.publish_members(writes)?;
+        let _ = self.apply_locked(&mut inner);
+        Ok(())
+    }
+
+    /// Hand `columns`, a writer's appends to stream `s`, to the inbox
+    /// (carried_folds.md §3.11.5). Runs no program code. After the
+    /// stream's end, a commit's publish is refused and a drop's is
+    /// discarded and counted (`stream_dropped`). A drop's publish moves
+    /// the revision of every member cell, so the next read of any of
+    /// them, by any kernel, applies it.
+    fn publish(&self, s: usize, body: Body, trigger: Trigger) -> Result<(), (WriteError, Body)> {
+        let mut inner = self.lock();
+        if inner.data.streams[s].ended {
+            match trigger {
+                Trigger::Commit => {
+                    let e = refused(&self.defs.streams[s].name, StreamRefusal::Ended);
+                    return Err((e, body));
+                }
+                Trigger::Drop => {
+                    inner.dropped[s] += 1;
+                    if let Some(cell) = self.streams[s].as_ref().and_then(|m| m.dropped.as_ref()) {
+                        cell.publish_established(Value::U64(inner.dropped[s]));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        inner.inbox.push(Contribution { stream: s, body });
+        self.pending.store(true, Ordering::Release);
+        drop(inner);
+        if trigger == Trigger::Drop {
+            for member in self.members() {
+                member.touch();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A writer's appends to one `shared` stream since its last publish
+/// (carried_folds.md §3.11.2): the elements as they were appended, one
+/// list per member. Publishing hands them to the stream's cell, and
+/// dropping the outbox publishes what it holds, running no program
+/// code, during a panic's unwinding as at any other time.
+pub(crate) struct Outbox {
+    cell: Arc<StreamCell>,
+    stream: usize,
+    columns: Vec<Vec<Value>>,
+}
+
+impl std::fmt::Debug for Outbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outbox")
+            .field("stream", &self.cell.defs.streams[self.stream].name)
+            .field("elements", &self.columns.first().map_or(0, Vec::len))
+            .finish()
+    }
+}
+
+impl Outbox {
+    fn new(cell: Arc<StreamCell>, stream: usize) -> Self {
+        let columns = vec![Vec::new(); cell.defs.streams[stream].columns.len()];
+        Self {
+            cell,
+            stream,
+            columns,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.columns.first().is_none_or(Vec::is_empty)
+    }
+
+    fn push(&mut self, lists: Vec<Vec<Value>>) {
+        for (column, values) in self.columns.iter_mut().zip(lists) {
+            column.extend(values);
+        }
+    }
+
+    /// Publish what the outbox holds, and answer whether it held
+    /// anything. On a refusal the outbox keeps it.
+    fn publish(&mut self, trigger: Trigger) -> Result<bool, WriteError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let empty = vec![Vec::new(); self.columns.len()];
+        let columns = std::mem::replace(&mut self.columns, empty);
+        match self
+            .cell
+            .publish(self.stream, Body::Elements(columns), trigger)
+        {
+            Ok(()) => Ok(true),
+            Err((e, body)) => {
+                if let Body::Elements(columns) = body {
+                    self.columns = columns;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Outbox {
+    /// Publish what the writer appended and did not commit: a hand-off
+    /// under the cell's lock, which runs no step, so a drop delivers
+    /// what the kernel appended and computes nothing. A contribution
+    /// after the stream's end is discarded and counted.
+    fn drop(&mut self) {
+        let _ = self.publish(Trigger::Drop);
+    }
+}
+
+// ── Distributed streams (carried_folds.md §3.12) ────────────────────
+
+/// Fold `columns`, a batch of raw elements of the distributed stream
+/// carry `c` reads, into `acc` through the carry's fold: the lift
+/// (`map:`) and the combine, element by element.
+fn lift_into(
+    defs: &StreamDefs,
+    c: usize,
+    acc: &mut Vec<Value>,
+    columns: &[Vec<Value>],
+    pull: &mut dyn FnMut(&str) -> Value,
+    engine: crate::Engine,
+    bodies: &mut BodyKernels,
+) {
+    let def = &defs.carries[c];
+    let reads: Vec<Value> = def
+        .sources
+        .iter()
+        .map(|&(s, col)| list_value(&columns[col], defs.streams[s].columns[col].ty))
+        .collect();
+    let cascade: Vec<Value> = def.cascade_outputs.iter().map(|o| pull(o)).collect();
+    fold_into(&def.fold, acc, reads, &cascade, engine, bodies);
+}
+
+/// Combine `delta`, an accumulator of carry `c`, into `acc` through the
+/// carry's combine: its step over two accumulators.
+fn combine_into(
+    defs: &StreamDefs,
+    c: usize,
+    acc: &mut Vec<Value>,
+    delta: &[Value],
+    pull: &mut dyn FnMut(&str) -> Value,
+    engine: crate::Engine,
+    bodies: &mut BodyKernels,
+) {
+    let combine = defs.carries[c]
+        .combine
+        .as_ref()
+        .expect("a carry over a distributed stream has a combine");
+    let reads: Vec<Value> = combine
+        .fold
+        .reads
+        .iter()
+        .map(|(name, _)| {
+            let j = combine
+                .inputs
+                .iter()
+                .position(|n| n == name)
+                .expect("the combine reads its own lists");
+            list_value(std::slice::from_ref(&delta[j]), combine.fold.acc_types[j])
+        })
+        .collect();
+    let cascade: Vec<Value> = combine.cascade_outputs.iter().map(|o| pull(o)).collect();
+    fold_into(&combine.fold, acc, reads, &cascade, engine, bodies);
+}
+
+/// An accumulation one instance sends: how many elements, and per carry
+/// over the stream its accumulator.
+type Accs = (u64, Vec<Vec<Value>>);
+
+/// The node a kernel built under a distributed stream's scope keeps for
+/// the kernels built under it: they publish their accumulations to its
+/// inbox, which the kernel combines into its own at its commit, and
+/// forwards unopened when it is dropped (§3.12).
+pub(crate) struct DistNode {
+    cell: Arc<StreamCell>,
+    stream: usize,
+    /// Where the kernel publishes: the node of the kernel it was built
+    /// under, or the scope's cell for `None`.
+    parent: Option<Arc<DistNode>>,
+    inner: Mutex<NodeInner>,
+}
+
+struct NodeInner {
+    inbox: Vec<Accs>,
+    /// Whether the kernel was dropped: a publish to it goes on to its
+    /// parent.
+    closed: bool,
+}
+
+impl DistNode {
+    fn new(cell: Arc<StreamCell>, stream: usize, parent: Option<Arc<DistNode>>) -> Arc<Self> {
+        Arc::new(DistNode {
+            cell,
+            stream,
+            parent,
+            inner: Mutex::new(NodeInner {
+                inbox: Vec::new(),
+                closed: false,
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, NodeInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Hand `accs` to this node, or past it when its kernel was dropped:
+    /// a move under its lock, which runs no program code.
+    fn publish(&self, accs: Accs, trigger: Trigger) -> Result<(), (WriteError, Accs)> {
+        {
+            let mut inner = self.lock();
+            if !inner.closed {
+                inner.inbox.push(accs);
+                return Ok(());
+            }
+        }
+        forward(&self.parent, &self.cell, self.stream, accs, trigger)
+    }
+
+    /// Close the node, and answer what waited in it.
+    fn close(&self) -> Vec<Accs> {
+        let mut inner = self.lock();
+        inner.closed = true;
+        std::mem::take(&mut inner.inbox)
+    }
+}
+
+/// Publish `accs` to `parent`, or to the scope's cell for `None`.
+fn forward(
+    parent: &Option<Arc<DistNode>>,
+    cell: &StreamCell,
+    stream: usize,
+    accs: Accs,
+    trigger: Trigger,
+) -> Result<(), (WriteError, Accs)> {
+    match parent {
+        Some(node) => node.publish(accs, trigger),
+        None => {
+            let (count, accs) = accs;
+            cell.publish(stream, Body::Accs { count, accs }, trigger)
+                .map_err(|(e, body)| match body {
+                    Body::Accs { count, accs } => (e, (count, accs)),
+                    Body::Elements(_) => unreachable!("published as accumulators"),
+                })
+        }
+    }
+}
+
+/// A kernel's view of its own subtree's accumulation, and the cells its
+/// slots for the folds' values are bound to.
+struct View {
+    accs: Vec<Vec<Value>>,
+    cells: Vec<Vec<SharedCell>>,
+}
+
+/// A kernel's instance of a distributed stream (§3.12): its own folds of
+/// the stream, which accumulate what it appends and what the kernels
+/// built under it send, and send their accumulation since the last
+/// publish to the kernel it was built under, or to the scope, at its
+/// commit and its drop.
+pub(crate) struct Instance {
+    cell: Arc<StreamCell>,
+    stream: usize,
+    parent: Option<Arc<DistNode>>,
+    /// The node its children publish to; `None` for a fork of the scope,
+    /// whose children publish to the scope's cell.
+    node: Option<Arc<DistNode>>,
+    consts: Option<HashMap<String, Value>>,
+    /// Per carry over the stream, the accumulation since the last
+    /// publish; `None` when there is none.
+    outbox: Option<Vec<Vec<Value>>>,
+    count: u64,
+    view: Option<View>,
+    bodies: BodyKernels,
+}
+
+impl std::fmt::Debug for Instance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instance")
+            .field("stream", &self.cell.defs.streams[self.stream].name)
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Instance {
+    /// An instance publishing to `parent` (the scope for `None`), with a
+    /// node of its own and a view when `bound`, a kernel built under it.
+    fn new(
+        cell: Arc<StreamCell>,
+        stream: usize,
+        parent: Option<Arc<DistNode>>,
+        bound: bool,
+    ) -> Self {
+        let node = bound.then(|| DistNode::new(cell.clone(), stream, parent.clone()));
+        let consts = cell.lock().consts.clone();
+        let mut instance = Instance {
+            cell,
+            stream,
+            parent,
+            node,
+            consts,
+            outbox: None,
+            count: 0,
+            view: None,
+            bodies: BodyKernels::default(),
+        };
+        if bound {
+            let carries = instance.carries();
+            let accs: Vec<Vec<Value>> = carries.iter().map(|&c| instance.start(c)).collect();
+            let word = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut bit = 0u8;
+            let cells = carries
+                .iter()
+                .zip(&accs)
+                .map(|(&c, acc)| {
+                    let def = &instance.cell.defs.carries[c];
+                    let values = acc_values(def, &acc_data(acc));
+                    def.fold
+                        .acc_types
+                        .iter()
+                        .zip(values)
+                        .map(|(&ty, v)| {
+                            let cell = SharedCell::broadcast(ty, v, word.clone(), bit);
+                            bit = (bit + 1).min(63);
+                            cell
+                        })
+                        .collect()
+                })
+                .collect();
+            instance.view = Some(View { accs, cells });
+        }
+        instance
+    }
+
+    /// A fork's instance: the same parent, a node of its own when the
+    /// original has one, no accumulation and no view of its own, so a
+    /// fork reads the view of the kernel it was forked from.
+    fn fork(&self) -> Self {
+        Instance {
+            cell: self.cell.clone(),
+            stream: self.stream,
+            parent: self.parent.clone(),
+            node: self
+                .node
+                .as_ref()
+                .map(|_| DistNode::new(self.cell.clone(), self.stream, self.parent.clone())),
+            consts: self.consts.clone(),
+            outbox: None,
+            count: 0,
+            view: None,
+            bodies: BodyKernels::default(),
+        }
+    }
+
+    fn carries(&self) -> Vec<usize> {
+        self.cell.defs.carries_over(self.stream)
+    }
+
+    fn pull(&self, name: &str) -> Value {
+        self.consts
+            .as_ref()
+            .and_then(|c| c.get(name).cloned())
+            .unwrap_or(Value::None)
+    }
+
+    /// Carry `c`'s start, the accumulator of no element.
+    fn start(&self, c: usize) -> Vec<Value> {
+        self.cell.defs.carries[c]
+            .init_outputs
+            .iter()
+            .map(|o| self.pull(o))
+            .collect()
+    }
+
+    /// The constants, taken from the cell once it has them.
+    fn ensure_consts(&mut self) {
+        if self.consts.is_none() {
+            self.consts = self.cell.lock().consts.clone();
+        }
+    }
+
+    /// Publish the view's accumulators to its cells.
+    fn publish_view(&self) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for ((&c, acc), cells) in self.carries().iter().zip(&view.accs).zip(&view.cells) {
+            let def = &self.cell.defs.carries[c];
+            for (cell, v) in cells.iter().zip(acc_values(def, &acc_data(acc))) {
+                cell.publish_established(v);
+            }
+        }
+    }
+
+    /// Fold a batch of raw elements into the accumulation and the view,
+    /// on `engine`, all or nothing.
+    fn append(&mut self, columns: &[Vec<Value>], engine: crate::Engine) -> Result<(), WriteError> {
+        self.ensure_consts();
+        let carries = self.carries();
+        let defs = self.cell.defs.clone();
+        let saved = (
+            self.outbox.clone(),
+            self.view.as_ref().map(|v| v.accs.clone()),
+        );
+        let consts = self.consts.clone();
+        let mut pull = |name: &str| {
+            consts
+                .as_ref()
+                .and_then(|c| c.get(name).cloned())
+                .unwrap_or(Value::None)
+        };
+        let starts: Vec<Vec<Value>> = carries.iter().map(|&c| self.start(c)).collect();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outbox = self.outbox.get_or_insert_with(|| starts.clone());
+            for (i, &c) in carries.iter().enumerate() {
+                lift_into(
+                    &defs,
+                    c,
+                    &mut outbox[i],
+                    columns,
+                    &mut pull,
+                    engine,
+                    &mut self.bodies,
+                );
+                if let Some(view) = &mut self.view {
+                    lift_into(
+                        &defs,
+                        c,
+                        &mut view.accs[i],
+                        columns,
+                        &mut pull,
+                        engine,
+                        &mut self.bodies,
+                    );
+                }
+            }
+        }));
+        if let Err(payload) = outcome {
+            self.outbox = saved.0;
+            if let (Some(view), Some(accs)) = (&mut self.view, saved.1) {
+                view.accs = accs;
+            }
+            return Err(refused(
+                &defs.streams[self.stream].name,
+                StreamRefusal::Advance {
+                    reason: crate::kernel::panic_message(&payload),
+                },
+            ));
+        }
+        self.count += columns.first().map_or(0, Vec::len) as u64;
+        self.publish_view();
+        Ok(())
+    }
+
+    /// Combine what the kernels built under this one sent into the
+    /// accumulation and the view; answers the refusals of those that
+    /// failed, which were not combined.
+    fn absorb(&mut self, engine: crate::Engine) -> Vec<WriteError> {
+        let Some(node) = &self.node else {
+            return Vec::new();
+        };
+        let waiting = std::mem::take(&mut node.lock().inbox);
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_consts();
+        let carries = self.carries();
+        let defs = self.cell.defs.clone();
+        let consts = self.consts.clone();
+        let mut pull = |name: &str| {
+            consts
+                .as_ref()
+                .and_then(|c| c.get(name).cloned())
+                .unwrap_or(Value::None)
+        };
+        let starts: Vec<Vec<Value>> = carries.iter().map(|&c| self.start(c)).collect();
+        let mut failures = Vec::new();
+        for (count, accs) in waiting {
+            let saved = (
+                self.outbox.clone(),
+                self.view.as_ref().map(|v| v.accs.clone()),
+            );
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let outbox = self.outbox.get_or_insert_with(|| starts.clone());
+                for (i, &c) in carries.iter().enumerate() {
+                    combine_into(
+                        &defs,
+                        c,
+                        &mut outbox[i],
+                        &accs[i],
+                        &mut pull,
+                        engine,
+                        &mut self.bodies,
+                    );
+                    if let Some(view) = &mut self.view {
+                        combine_into(
+                            &defs,
+                            c,
+                            &mut view.accs[i],
+                            &accs[i],
+                            &mut pull,
+                            engine,
+                            &mut self.bodies,
+                        );
+                    }
+                }
+            }));
+            match outcome {
+                Ok(()) => self.count += count,
+                Err(payload) => {
+                    self.outbox = saved.0;
+                    if let (Some(view), Some(a)) = (&mut self.view, saved.1) {
+                        view.accs = a;
+                    }
+                    failures.push(refused(
+                        &defs.streams[self.stream].name,
+                        StreamRefusal::Advance {
+                            reason: crate::kernel::panic_message(&payload),
+                        },
+                    ));
+                }
+            }
+        }
+        self.publish_view();
+        failures
+    }
+
+    /// Publish the accumulation since the last publish, as it is; on a
+    /// refusal the instance keeps it.
+    fn publish(&mut self, trigger: Trigger) -> Result<bool, WriteError> {
+        let Some(accs) = self.outbox.take() else {
+            return Ok(false);
+        };
+        let count = std::mem::take(&mut self.count);
+        match forward(
+            &self.parent,
+            &self.cell,
+            self.stream,
+            (count, accs),
+            trigger,
+        ) {
+            Ok(()) => Ok(true),
+            Err((e, (count, accs))) => {
+                self.outbox = Some(accs);
+                self.count = count;
+                Err(e)
+            }
+        }
+    }
+
+    /// The commit: what the kernels under it sent combined in, the
+    /// accumulation published, and applied at once where it went to the
+    /// scope.
+    fn commit(&mut self, engine: crate::Engine) -> Vec<WriteError> {
+        let mut failures = self.absorb(engine);
+        match self.publish(Trigger::Commit) {
+            Ok(true) if self.parent.is_none() => failures.extend(self.cell.apply_pending()),
+            Ok(_) => {}
+            Err(e) => failures.push(e),
+        }
+        failures
+    }
+
+    /// A release's publish, as a drop's, which runs no step: what waits in
+    /// the node goes on unopened, and the accumulation is published.
+    fn release(&mut self) {
+        if let Some(node) = &self.node {
+            let waiting = std::mem::take(&mut node.lock().inbox);
+            for accs in waiting {
+                let _ = forward(&self.parent, &self.cell, self.stream, accs, Trigger::Drop);
+            }
+        }
+        let _ = self.publish(Trigger::Drop);
+    }
+}
+
+impl Drop for Instance {
+    /// Publish the accumulation, and close the node, sending on what
+    /// waited in it unopened: moves under locks, which run no step.
+    fn drop(&mut self) {
+        if let Some(node) = &self.node {
+            for accs in node.close() {
+                let _ = forward(&self.parent, &self.cell, self.stream, accs, Trigger::Drop);
+            }
+        }
+        let _ = self.publish(Trigger::Drop);
+    }
+}
+
+/// A carry's data holding the accumulator `acc`, for [`acc_values`].
+fn acc_data(acc: &[Value]) -> CarryData {
+    CarryData {
+        acc: Some(acc.to_vec()),
+        ..CarryData::default()
+    }
+}
+
+/// Give `child`, bound under `outer`, its instance of every distributed
+/// stream visible at `outer` that `child`'s program does not declare
+/// (§3.12): of `outer`'s own program's, publishing to the scope, and of
+/// each `outer` holds an instance of with a node, publishing to that
+/// node. Each instance's view cells are bound to `child`'s inputs named
+/// as the folds' values, so `child` reads its own subtree's.
+pub(crate) fn bind_child(
+    child: &mut dyn Kernel,
+    outer: &dyn Kernel,
+) -> Result<(), crate::kernel::SharedCellError> {
+    let Some(o) = view(outer) else {
+        return Ok(());
+    };
+    let own: Vec<String> = view(child).map_or_else(Vec::new, |s| s.defs.names());
+    let mut made: Vec<(Arc<StreamCell>, usize, Option<Arc<DistNode>>)> = Vec::new();
+    if let Some(cell) = &o.cell {
+        for (s, def) in o.defs.streams.iter().enumerate() {
+            if def.distributed && !own.contains(&def.name) {
+                made.push((cell.clone(), s, None));
+            }
+        }
+    }
+    for instance in &o.instances {
+        let name = &instance.cell.defs.streams[instance.stream].name;
+        if let Some(node) = &instance.node
+            && !own.contains(name)
+        {
+            made.push((instance.cell.clone(), instance.stream, Some(node.clone())));
+        }
+    }
+    if made.is_empty() {
+        return Ok(());
+    }
+    let instances: Vec<Instance> = made
+        .into_iter()
+        .map(|(cell, s, parent)| Instance::new(cell, s, parent, true))
+        .collect();
+    for instance in &instances {
+        let Some(v) = &instance.view else { continue };
+        for (&c, cells) in instance.carries().iter().zip(&v.cells) {
+            let Some(combine) = &instance.cell.defs.carries[c].combine else {
+                continue;
+            };
+            for (name, cell) in combine.value_outputs.iter().zip(cells) {
+                if crate::kernel::KernelInternals::input_index(child, SEAL, name).is_some() {
+                    child.bind_input_cell(name, cell.clone())?;
+                }
+            }
+        }
+    }
+    let mut state = take(child).unwrap_or_else(|| Box::new(StreamsState::writer_only()));
+    state.instances.extend(instances);
+    put_back(child, state);
+    Ok(())
 }

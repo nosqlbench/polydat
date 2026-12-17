@@ -257,6 +257,11 @@ impl crate::kernel::Kernel for PolydatKernel {
         name: &str,
         cell: crate::kernel::SharedCell,
     ) -> Result<(), crate::kernel::SharedCellError> {
+        if crate::kernel::stream::owns(self, name) {
+            return Err(crate::kernel::SharedCellError::StreamOwned {
+                name: name.to_string(),
+            });
+        }
         let program = self.program().clone();
         let shared = program.shared_outputs();
         let idx = program.find_input(name).filter(|_| shared.contains(&name));
@@ -326,7 +331,10 @@ impl crate::kernel::Kernel for PolydatKernel {
         self.advance_broadcasts();
     }
     fn commit_write_throughs(&mut self) -> Result<(), crate::kernel::WriteThroughError> {
-        PolydatKernel::commit_own_write_throughs(self)
+        PolydatKernel::commit_own_write_throughs(self)?;
+        // Then the appends to `shared` streams this kernel made as a
+        // writer (carried_folds.md §3.11.3).
+        crate::kernel::stream::commit(self).map_err(crate::kernel::WriteThroughError::stream)
     }
     fn program_id(&self) -> crate::kernel::ProgramId {
         crate::kernel::ProgramId(std::sync::Arc::as_ptr(self.program()) as *const () as usize)
@@ -377,6 +385,13 @@ impl crate::kernel::KernelInternals for PolydatKernel {
     }
     fn input_is_cell_bound_at(&self, _: crate::kernel::Seal, index: usize) -> bool {
         self.state_ref().shared_cell(index).is_some()
+    }
+    fn input_cell_at(
+        &self,
+        _: crate::kernel::Seal,
+        index: usize,
+    ) -> Option<crate::kernel::SharedCell> {
+        self.state_ref().shared_cell(index)
     }
     fn plan_put(
         &self,

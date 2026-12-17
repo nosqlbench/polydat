@@ -1126,7 +1126,14 @@ fn parse_cycle_binding_with_modifier(
     // so it is rejected elsewhere rather than silently ignored.
     let type_annotation = if matches!(p.peek(), TokenKind::Colon) {
         p.advance(); // consume ':'
-        let typ = p.expect_type()?;
+        // A `shared` stream, `shared x: stream(T, …) := []`, is the
+        // register of a stream the scope owns (carried_folds.md §3.11.1);
+        // its type is held as its canonical text, as an extern's is.
+        let typ = if p.at_stream_type() {
+            TypeExpr::Named(p.expect_stream_type()?)
+        } else {
+            p.expect_type()?
+        };
         if !modifier.is_shared() {
             return Err(format!(
                 "type annotation `{name}: {typ}` is only supported on `shared`                  bindings (it pins the shared cell's type). For a plain typed                  slot use `extern {name}: {typ} = …` at {}",

@@ -1,0 +1,61 @@
+// Copyright 2024-2026 Jonathan Shook
+// SPDX-License-Identifier: Apache-2.0
+
+// streams_fibers.polydat — the shape of a host that runs fibers under a
+// scope (carried_folds.md §3.13).
+//
+// A host makes a scope kernel, then one fiber kernel per fiber as a
+// fork of it, and per operation a child built under its fiber with
+// `instantiate_under`. Each child appends what it observed to the
+// scope's `shared` stream, on its own kernel, and publishes it when the
+// host commits the child or drops it. A long-lived fork of the scope,
+// the activation scope, evaluates the phase's stop condition over the
+// live total at each check. At the phase's end the scope ends the
+// stream; a contribution published after that is discarded and
+// counted.
+//
+// The script is one thread's view of it; `shared_streams.rs` runs the
+// same shape with each fiber on a thread of its own.
+//
+// Two fibers, and the activation scope:
+//
+//: fork fiber1
+//: fork fiber2
+//: fork activation
+//
+// Operations under each fiber, each a module instantiated under it:
+//
+//: module op1 of fiber1
+//: module op2 of fiber2
+//: on op1 append latencies [120, 80]
+//: on op2 append latencies [300]
+//: commit op1
+//: on activation expect stop = false
+//: on activation expect observed = 200
+//
+// `op2` is dropped without a commit; the activation scope's next check
+// applies it.
+//
+//: drop op2
+//: on activation expect observed = 500
+//: on activation expect stop = true
+//
+// The phase ends: the scope ends the stream. A late operation's
+// contribution, dropped after the end, is counted.
+//
+//: end latencies
+//: module op3 of fiber1
+//: on op3 append latencies [10]
+//: drop op3
+//: expect observed = 500
+//: expect samples = 3
+//: expect late = 1
+
+input cycle: u64
+
+shared latencies: stream(u64, keep: 16) := []
+
+observed := fold(for l in latencies, u64_add(_, _), 0)
+samples := stream_count(latencies)
+stop := observed >= 400
+late := stream_dropped(latencies)

@@ -545,6 +545,18 @@ is refolded. Every reducer over a stream is a carried fold
 ([carried_folds.md](carried_folds.md) §3.3): `mean_of(for x in rates,
 map: x)` folds each appended element once.
 
+A distributed stream's folds ([carried_folds.md](carried_folds.md)
+§3.12) are written as a lift, a combine and an identity, and the
+library has one of each for three accumulators: `welford_of(x)` with
+`welford_merge(a, b)` (the combine of Chan, Golub and LeVeque) and
+`welford_init()`; `kahan_of(x)` with `kahan_merge(a, b)` (the second's
+sum, then its lost low-order part, into the first) and `kahan(0.0,
+0.0)`; and `extremum_of(x)` with `min_merge(a, b)` and `max_merge(a, b)`
+and `extremum(0, 0.0)`. A lift of a `None` sample is the accumulator of
+no sample, and each combine leaves the other accumulator exactly as it
+is beside that one. A combine of floats rounds, so the last bits depend
+on the order the accumulators meet in.
+
 The segmenting reducers cut a stream into segments and answer the
 stream of their products ([carried_folds.md](carried_folds.md) §3.4,
 §3.6.1): each is a module whose output is a stream, taking the source,

@@ -124,6 +124,10 @@ pub(crate) struct SharedCellInner {
     pub(crate) bit: u8,
     /// What the cell is for, fixed when it is made ([`CellRole`]).
     role: CellRole,
+    /// The `shared` stream this cell is a slot of, for a cell a stream
+    /// cell publishes (carried_folds.md §3.11): set once, when the
+    /// stream cell is made, and read by [`SharedCell::settle`].
+    stream: std::sync::OnceLock<crate::kernel::stream::StreamLink>,
     /// The type a slot bound to the cell writes it by: `Some(ty)` for a
     /// register, `None` for a broadcast cell, which no slot writes.
     /// Decided from `role` when the cell is made, so a slot's write
@@ -294,7 +298,59 @@ impl SharedCell {
             role,
             writes,
             born_seeded,
+            stream: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Link the cell to the `shared` stream whose slot it is, once.
+    pub(crate) fn link_stream(&self, link: crate::kernel::stream::StreamLink) {
+        let _ = self.0.stream.set(link);
+    }
+
+    /// The `shared` stream this cell is a slot of, while a kernel holds
+    /// it: how a kernel built under the stream's scope finds the stream
+    /// it appends to.
+    pub(crate) fn stream_cell(&self) -> Option<Arc<crate::kernel::stream::StreamCell>> {
+        self.0.stream.get()?.cell()
+    }
+
+    /// A publication of the value the cell holds: the revision and the
+    /// intent bit move, and the value does not, so every holder's next
+    /// read takes the cell again. What a writer's drop does to the
+    /// slots of the `shared` stream it published to, so the next read
+    /// of any of them applies the contribution (carried_folds.md
+    /// §3.11.3).
+    pub(crate) fn touch(&self) {
+        {
+            let _guard = self.0.value.lock().unwrap_or_else(|p| p.into_inner());
+            self.0.revision.fetch_add(1, Ordering::Release);
+        }
+        self.0
+            .scope_intent_dirty
+            .fetch_or(1u64 << self.0.bit, Ordering::Release);
+    }
+
+    /// Before a read of the cell's value: when the cell is a slot of a
+    /// `shared` stream with a contribution waiting in its inbox, apply
+    /// the inbox, once, under the stream's lock (carried_folds.md
+    /// §3.11.3). One load for any other cell, and one more for a
+    /// stream's slot with nothing waiting.
+    #[inline]
+    pub(crate) fn settle(&self) {
+        if let Some(link) = self.0.stream.get()
+            && link.pending()
+        {
+            Self::settle_cold(link);
+        }
+    }
+
+    /// [`Self::settle`] past its checks, out of line.
+    #[cold]
+    #[inline(never)]
+    fn settle_cold(link: &crate::kernel::stream::StreamLink) {
+        if let Some(cell) = link.cell() {
+            let _ = cell.apply_pending();
+        }
     }
 
     /// What the cell is for ([`CellRole`]), fixed when it was made.
@@ -448,6 +504,7 @@ impl SharedCell {
         // more than it needed to. The other order would pair a newer
         // revision with an older value, and the reader would hold the
         // old value as current until some later publication.
+        self.settle();
         let revision = self.0.revision.load(Ordering::Acquire);
         let value = self.0.value.lock().unwrap().clone();
         CellSnapshot { value, revision }
@@ -1232,6 +1289,7 @@ impl EngineCore {
         idx: usize,
     ) -> Value {
         if let Some(cell) = shared_cells.get(idx).and_then(|c| c.as_ref()) {
+            cell.settle();
             let value = cell.0.value.lock().unwrap().clone();
             return match input_types.get(idx) {
                 Some(&slot) if slot != cell.port_type() => held_as(value, slot),

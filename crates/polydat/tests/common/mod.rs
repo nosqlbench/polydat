@@ -6,5 +6,6 @@
 #![allow(dead_code)]
 
 pub mod coverage_cases;
+pub mod stream_model;
 pub mod stream_script;
 pub mod superfuzz;

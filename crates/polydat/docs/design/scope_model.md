@@ -419,6 +419,43 @@ caches across kernels. The complete memory-order rules and both consumer
 realizations are in
 [cross_fiber_invalidation.md](cross_fiber_invalidation.md).
 
+### 6.3 Shared streams
+
+A `shared x: stream(T, keep: N) := []` is a stream that is a register of
+the scope that declares it ([carried_folds.md](carried_folds.md) §3.11).
+Its kept lists, its count, its ended flag, its count of discarded
+contributions, and the slots of every fold over it and of every product
+stream such a fold makes are `shared` registers of the scope, so every
+fork of the scope and every kernel built under it reads them as it
+reads any register (§6, §6.2). Their state is one `StreamCell`, which
+publishes those registers after every write it applies:
+
+- **The declaring kernel writes the stream directly.** An append, a
+  segment's close and the end are each one write of the cell's state
+  under its lock, through the scope's cascade.
+- **Every other kernel attached to the cells is a writer.** A fork of
+  the scope, and a kernel built under it on any path and at any depth,
+  appends to an outbox of its own. `commit_write_throughs` publishes the
+  outbox and applies it at once; the writer's drop publishes it and
+  runs nothing, and the next read or write of the stream by any kernel
+  applies it. Each contribution is applied once, as one write, in an
+  order nothing fixes.
+- **The end is the declaring kernel's.** After it, a commit's
+  contribution is refused and a drop's is discarded and counted
+  (`stream_dropped`). No other kernel ends the stream or closes its
+  segments.
+- A kernel whose program declares a stream of the same name owns that
+  name for its subtree (§5): its own stream, which the scope's does not
+  reach.
+- **A distributed shared stream** (`distributed: true`) gives every
+  kernel built under the scope, when it is bound, an instance of its own
+  of the stream's folds: its appends fold there, and its commit or drop
+  sends the accumulation to the kernel it was built under, or to the
+  scope, which combines it ([carried_folds.md](carried_folds.md) §3.12).
+- `reset_inputs` leaves a shared stream as it is, as it leaves every slot
+  bound to a cell. A kernel created from the program starts with a
+  stream cell of its own, as it starts with `shared` cells of its own.
+
 ## 7. Scope coordinates
 
 A `ScopeCoord` is the ordered name/value map of iteration externs owned by one

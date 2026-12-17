@@ -840,11 +840,23 @@ pub enum SharedCellError {
         /// The `shared` binding named.
         name: String,
     },
+    /// The slot is one a stream owns (carried_folds.md §5.4): only the
+    /// stream's writes put it, and a `shared` stream's slots are bound to
+    /// its own cells, which no host attaches.
+    StreamOwned {
+        /// The slot named.
+        name: String,
+    },
 }
 
 impl std::fmt::Display for SharedCellError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SharedCellError::StreamOwned { name } => write!(
+                f,
+                "'{name}' is a slot a stream owns, which only the stream's writes put; no cell \
+                 is attached to it (carried_folds.md §5.4)"
+            ),
             SharedCellError::Broadcast { name } => write!(
                 f,
                 "the cell offered for the `shared` binding '{name}' is a computed output's \
@@ -906,6 +918,26 @@ pub enum WriteThroughError {
         /// Why the write was refused.
         error: WriteError,
     },
+    /// A contribution to a `shared` stream (carried_folds.md §3.11) was
+    /// refused at its publish, as one after the stream's end, or failed
+    /// when the commit applied it, and was not applied.
+    Stream {
+        /// The stream.
+        stream: String,
+        /// Why: a [`WriteError::Stream`] naming the stream.
+        error: WriteError,
+    },
+}
+
+impl WriteThroughError {
+    /// A stream write's refusal as the commit that met it reports it.
+    pub(crate) fn stream(error: WriteError) -> Self {
+        let stream = match &error {
+            WriteError::Stream { stream, .. } => stream.clone(),
+            _ => String::new(),
+        };
+        WriteThroughError::Stream { stream, error }
+    }
 }
 
 impl std::fmt::Display for WriteThroughError {
@@ -930,6 +962,12 @@ impl std::fmt::Display for WriteThroughError {
             WriteThroughError::Write { cell, error } => {
                 write!(f, "write-through into `{cell}`: {error}")
             }
+            WriteThroughError::Stream { stream, error } => {
+                write!(
+                    f,
+                    "a contribution to the `shared` stream `{stream}`: {error}"
+                )
+            }
         }
     }
 }
@@ -937,7 +975,9 @@ impl std::fmt::Display for WriteThroughError {
 impl std::error::Error for WriteThroughError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            WriteThroughError::Write { error, .. } => Some(error),
+            WriteThroughError::Write { error, .. } | WriteThroughError::Stream { error, .. } => {
+                Some(error)
+            }
             WriteThroughError::CellType { .. } => None,
         }
     }
@@ -1777,6 +1817,13 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// [`Self::append`] for a stream of a record type: one list per
     /// member, by the member's name, all of one length.
+    ///
+    /// On a `shared` stream (carried_folds.md §3.11) of a kernel that
+    /// does not declare it, a fork of its scope or a kernel built under
+    /// the scope, an append goes to the kernel's outbox for the stream,
+    /// which [`Self::commit_write_throughs`] or the kernel's drop
+    /// publishes; the kernel that declares it writes the stream
+    /// directly, as [`Self::append`] says.
     fn append_columns(&mut self, name: &str, columns: &[(&str, Value)]) -> Result<(), WriteError> {
         crate::kernel::stream::append(self, &[(name, columns)])
     }
@@ -1816,12 +1863,18 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     }
 
     /// [`Self::end_stream`] of every input stream not yet ended, as one
-    /// write.
+    /// write. The `shared` streams the kernel declares end in a second
+    /// write. A `shared` stream is ended only by the kernel that
+    /// declares it: on any other kernel [`Self::end_stream`] is refused
+    /// with [`StreamRefusal::NotOwner`](crate::kernel::stream::StreamRefusal::NotOwner),
+    /// and this ends only its own streams.
     fn end_streams(&mut self) -> Result<(), WriteError> {
         crate::kernel::stream::end_stream(self, None)
     }
 
-    /// The kernel's streams, input and product, with their counts.
+    /// The kernel's streams, input and product, with their counts; then
+    /// the `shared` input streams of the scopes around it that it may
+    /// append to (carried_folds.md §3.11), each as its scope holds it.
     fn streams(&self) -> Vec<crate::kernel::stream::StreamInfo> {
         crate::kernel::stream::streams(self)
     }
@@ -1874,6 +1927,11 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
     /// (a cell is the scope's register, not a value it holds), transit
     /// cells included. Callable concurrently on a kernel shared across
     /// threads (native_scope_trees.md §4).
+    ///
+    /// The kernel's own streams are copied with their carries' state; a
+    /// `shared` stream is the scope's register, which the fork reads
+    /// live and writes as a writer, through an outbox of its own that
+    /// starts empty (carried_folds.md §3.11.2).
     fn fork(&self) -> Box<dyn Kernel>;
 
     /// Pull every output a descendant bound to by cell, so the
@@ -1884,7 +1942,18 @@ pub trait Kernel: Send + Sync + internals::KernelInternals {
 
     /// Commit the Rule 2 write-throughs: pull each synthetic
     /// `__write_<name>` output and write it through the cell of the
-    /// shared binding it exports to. No-op for a kernel without them.
+    /// shared binding it exports to. Then publish what the kernel
+    /// appended, as a writer, to each `shared` stream (carried_folds.md
+    /// §3.11.3) and apply it, each outbox one contribution, applied once
+    /// through the stream's cascade: a contribution to a stream that has
+    /// ended is refused, and kept for the kernel's drop to discard, and
+    /// one whose cascade fails is not applied, each returned as
+    /// [`WriteThroughError::Stream`]. No-op for a kernel with neither.
+    ///
+    /// Dropping a kernel publishes its outboxes too, and runs nothing: a
+    /// drop delivers what the kernel appended, and the next read or write
+    /// of the stream applies it. A write-through, which a pull computes,
+    /// needs a commit.
     fn commit_write_throughs(&mut self) -> Result<(), WriteThroughError>;
 
     /// How input `name`'s type was established: written by the author,
@@ -2228,6 +2297,9 @@ pub(crate) mod internals {
         /// ([`Kernel::input_is_cell_bound`](crate::kernel::Kernel::input_is_cell_bound)
         /// by position).
         fn input_is_cell_bound_at(&self, _: Seal, index: usize) -> bool;
+
+        /// The cell input `index` is bound to, if it is bound to one.
+        fn input_cell_at(&self, _: Seal, index: usize) -> Option<crate::kernel::SharedCell>;
 
         /// What this kernel's engine works out once for putting
         /// `coordinates` together: the union of what they invalidate,

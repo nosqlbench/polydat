@@ -31,7 +31,12 @@ use super::records::{MemberValue, RecordType, RecordValue, Shape};
 type RecordClause = (crate::dsl::ast::ForSource, Option<(String, Vec<String>)>);
 
 /// The intrinsics that read a stream by name.
-pub(super) const INTRINSICS: [&str; 3] = ["stream_count", "stream_ended", "stream_open"];
+pub(super) const INTRINSICS: [&str; 4] = [
+    "stream_count",
+    "stream_ended",
+    "stream_open",
+    "stream_dropped",
+];
 
 /// The value a slot of `ty` starts with before a write puts it.
 fn zero_of(ty: PortType) -> Value {
@@ -130,19 +135,76 @@ impl Compiler {
     }
 
     /// Declare an input a stream owns: an extern of `ty` starting at
-    /// `default`, read by its name.
-    fn declare_owned(&mut self, out: &mut Vec<Statement>, name: &str, ty: PortType, span: Span) {
+    /// `default`, read by its name; for a `shared` stream a `shared`
+    /// register of `ty`, whose cell the stream's cell publishes
+    /// (carried_folds.md §3.11.2).
+    fn declare_owned(
+        &mut self,
+        out: &mut Vec<Statement>,
+        name: &str,
+        ty: PortType,
+        shared: bool,
+        span: Span,
+    ) {
         let default = match ty {
             PortType::U64 => Expr::IntLit(0, span),
             PortType::Bool => Expr::BoolLit(false, span),
             _ => Expr::ArrayLit(Vec::new(), span),
         };
+        if shared {
+            out.push(Statement::Binding(crate::dsl::ast::Binding {
+                targets: vec![name.to_string()],
+                value: default,
+                modifier: crate::dsl::ast::BindingModifier::SHARED,
+                type_annotation: Some(crate::dsl::ast::TypeExpr::Named(
+                    ty.to_keyword().to_string(),
+                )),
+                span,
+                author: crate::dsl::ast::BindingAuthor::Program,
+            }));
+            return;
+        }
         out.push(Statement::ExternPort(ExternPort {
             name: name.to_string(),
             typ: ty.to_keyword().to_string(),
             default: Some(default),
             span,
         }));
+    }
+
+    /// The stream a `shared x: stream(T, …) := []` declares, as the
+    /// extern form's port, or `None` for any other statement; a refusal
+    /// for a `shared` stream whose start is not `[]`.
+    fn shared_stream_port(stmt: &Statement) -> Result<Option<ExternPort>, String> {
+        let Statement::Binding(b) = stmt else {
+            return Ok(None);
+        };
+        if !b.modifier.is_shared() {
+            return Ok(None);
+        }
+        let Some(crate::dsl::ast::TypeExpr::Named(typ)) = &b.type_annotation else {
+            return Ok(None);
+        };
+        if polydat_grammar::StreamType::parse(typ).is_none() {
+            return Ok(None);
+        }
+        let [name] = b.targets.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(&b.value, Expr::ArrayLit(items, _) if items.is_empty()) {
+            return Err(format!(
+                "{}: stream `{name}`: a `shared` stream starts as `[]`, its empty history, and \
+                 `{}` is no empty history; appends write it (carried_folds.md §3.11.1)",
+                b.span,
+                super::pprint::pp_expr(&b.value)
+            ));
+        }
+        Ok(Some(ExternPort {
+            name: name.clone(),
+            typ: typ.clone(),
+            default: None,
+            span: b.span,
+        }))
     }
 
     /// Lower every `extern x: stream(T, …)` in `statements` to the
@@ -153,9 +215,15 @@ impl Compiler {
     ) -> Result<Vec<Statement>, String> {
         let mut out = Vec::with_capacity(statements.len());
         for stmt in statements {
-            let Statement::ExternPort(port) = &stmt else {
-                out.push(stmt);
-                continue;
+            let shared_port = Self::shared_stream_port(&stmt)?;
+            let shared = shared_port.is_some();
+            let port = match (&stmt, &shared_port) {
+                (_, Some(port)) => port,
+                (Statement::ExternPort(port), None) => port,
+                _ => {
+                    out.push(stmt);
+                    continue;
+                }
             };
             let Some(st) = polydat_grammar::StreamType::parse(&port.typ) else {
                 out.push(stmt);
@@ -174,10 +242,19 @@ impl Compiler {
                         .into(),
                 ));
             }
-            if st.distributed {
+            if st.distributed && !shared {
                 return Err(refuse(
-                    "`distributed: true` is a stream shared over the scopes built under it \
-                     (carried_folds.md §3.12), which is not built yet"
+                    "`distributed: true` is a `shared` stream's, shared over the scopes built \
+                     under the one that declares it: declare it `shared x: stream(T, \
+                     distributed: true) := []` (carried_folds.md §3.12)"
+                        .into(),
+                ));
+            }
+            if st.distributed && st.keep != 1 {
+                return Err(refuse(
+                    "a distributed stream keeps no element: each kernel built under the scope \
+                     folds its own, and the scope combines their accumulators; it takes no \
+                     `keep:` (carried_folds.md §3.12)"
                         .into(),
                 ));
             }
@@ -227,7 +304,7 @@ impl Compiler {
                 } else {
                     format!("{}__{member}", port.name)
                 };
-                self.declare_owned(&mut out, &kept_input, list, at);
+                self.declare_owned(&mut out, &kept_input, list, shared, at);
                 columns.push(ColumnDef {
                     member: member.clone(),
                     ty: *ty,
@@ -237,8 +314,12 @@ impl Compiler {
             }
             let count_input = format!("__stream_count_{}", port.name);
             let ended_input = format!("__stream_ended_{}", port.name);
-            self.declare_owned(&mut out, &count_input, PortType::U64, at);
-            self.declare_owned(&mut out, &ended_input, PortType::Bool, at);
+            self.declare_owned(&mut out, &count_input, PortType::U64, shared, at);
+            self.declare_owned(&mut out, &ended_input, PortType::Bool, shared, at);
+            let dropped_input = shared.then(|| format!("__stream_dropped_{}", port.name));
+            if let Some(dropped) = &dropped_input {
+                self.declare_owned(&mut out, dropped, PortType::U64, true, at);
+            }
             if !members[0].0.is_empty() {
                 let ty = RecordType::new(
                     columns
@@ -264,6 +345,9 @@ impl Compiler {
                 count_input,
                 ended_input,
                 producer: None,
+                shared,
+                dropped_input,
+                distributed: st.distributed,
             });
         }
         Ok(out)
@@ -275,7 +359,7 @@ impl Compiler {
             return None;
         }
         Some(match call.func.as_str() {
-            "stream_count" => PortType::U64,
+            "stream_count" | "stream_dropped" => PortType::U64,
             "stream_ended" => PortType::Bool,
             _ => {
                 let name = match call.args.first() {
@@ -332,6 +416,16 @@ impl Compiler {
         let (input, ty) = match call.func.as_str() {
             "stream_count" => (def.count_input.clone(), PortType::U64),
             "stream_ended" => (def.ended_input.clone(), PortType::Bool),
+            "stream_dropped" => match &def.dropped_input {
+                Some(input) => (input.clone(), PortType::U64),
+                None => {
+                    return Some(Err(refuse(format!(
+                        "`{name}` is no `shared` stream; `stream_dropped` counts the \
+                         contributions a `shared` stream discarded after its end \
+                         (carried_folds.md §3.11.4)"
+                    ))));
+                }
+            },
             _ => {
                 let Some(carry) = def.producer else {
                     return Some(Err(refuse(format!(
@@ -374,13 +468,25 @@ impl Compiler {
 
     /// An input the carry owns, declared on the assembler as an extern
     /// lowers: its slot, its passthrough, and its output.
-    pub(super) fn add_owned_input(&mut self, asm: &mut PolydatAssembler, name: &str, ty: PortType) {
+    pub(super) fn add_owned_input(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        name: &str,
+        ty: PortType,
+        shared: bool,
+    ) {
         asm.add_input(
             name,
             zero_of(ty),
             ty,
             crate::kernel::InputKind::ExternalWrite,
         );
+        if shared {
+            // The slot of a carry over a `shared` stream is a `shared`
+            // register, whose cell the stream's cell publishes
+            // (carried_folds.md §3.11.2).
+            asm.set_output_modifier(name, crate::dsl::ast::BindingModifier::SHARED);
+        }
         self.input_names.push(name.to_string());
         let passthrough = format!("__port_{name}");
         asm.add_node(
@@ -439,6 +545,66 @@ impl Compiler {
             }
         }
         let source_streams: BTreeSet<usize> = sources.iter().map(|&(s, _)| s).collect();
+        // A carry over a `shared` stream is the scope's, in its cell: it
+        // reads `shared` streams alone (carried_folds.md §3.11).
+        let shared = source_streams
+            .iter()
+            .any(|&s| self.stream_defs.streams[s].shared);
+        if let Some(&own) = source_streams
+            .iter()
+            .find(|&&s| shared && !self.stream_defs.streams[s].shared)
+        {
+            return Err(refuse(format!(
+                "its source zips the `shared` stream `{}` with `{}`, which is no `shared` stream; \
+                 the state of a fold over a `shared` stream is the scope's, and a stream of this \
+                 kernel's own is not (carried_folds.md §3.11)",
+                source_streams
+                    .iter()
+                    .map(|&s| &self.stream_defs.streams[s].name)
+                    .find(|n| **n != self.stream_defs.streams[own].name)
+                    .cloned()
+                    .unwrap_or_default(),
+                self.stream_defs.streams[own].name
+            )));
+        }
+        // A fold over a distributed stream is in the monoid form, over that
+        // stream alone, with no window and no segment (carried_folds.md
+        // §3.12, §14).
+        let distributed = source_streams
+            .iter()
+            .any(|&s| self.stream_defs.streams[s].distributed);
+        if distributed {
+            let name = &self.stream_defs.streams[parts.first_stream].name;
+            if source_streams.len() > 1 {
+                return Err(refuse(format!(
+                    "its source zips the distributed stream `{name}` with another stream; a fold \
+                     over a distributed stream reads that stream alone (carried_folds.md §3.12)"
+                )));
+            }
+            for (arg, what) in [
+                (
+                    args.last.is_some(),
+                    "`last:`, a window of the last elements,",
+                ),
+                (args.unstep.is_some(), "`unstep:`"),
+                (args.split.is_some(), "`split:`, a segment,"),
+                (args.keep.is_some(), "`keep:`"),
+            ] {
+                if arg {
+                    return Err(refuse(format!(
+                        "its source is the distributed stream `{name}`, whose elements no kernel \
+                         holds together: each kernel built under the scope folds its own and \
+                         the scope combines their accumulators, so {what} has no elements to \
+                         act on (carried_folds.md §3.12)"
+                    )));
+                }
+            }
+        }
+        let combine = if distributed {
+            Some(self.lower_combine(asm, call, &parts, targets, k, refuse)?)
+        } else {
+            None
+        };
         // The start: each leaf onto an output the writes pull.
         let mut init_outputs = Vec::new();
         for (j, (wire, ty)) in parts.init_wires.iter().zip(&parts.acc_types).enumerate() {
@@ -512,7 +678,8 @@ impl Compiler {
                         if matches!(&split, Split::Program(p) if !p.consts.is_empty()) {
                             split_reads_const = true;
                         }
-                        let product = self.declare_product(asm, targets, &parts, keep, refuse)?;
+                        let product =
+                            self.declare_product(asm, targets, &parts, keep, shared, refuse)?;
                         CarryForm::Segmented { product, split }
                     }
                 }
@@ -528,7 +695,7 @@ impl Compiler {
             } else {
                 format!("__carry_{k}_{j}")
             };
-            self.add_owned_input(asm, &name, *ty);
+            self.add_owned_input(asm, &name, *ty, shared);
             self.open_types.insert(name.clone(), *ty);
             acc_inputs.push(name);
         }
@@ -576,8 +743,141 @@ impl Compiler {
             acc_inputs,
             form,
             reads_const: parts.reads_const || split_reads_const,
+            combine,
         });
         Ok(())
+    }
+
+    /// The combine of a fold over a distributed stream (carried_folds.md
+    /// §3.12): the fold's step over two accumulators, its source the
+    /// leaves of one accumulator a writer sends, read from hidden lists
+    /// `__dist_<k>_<j>` the stream cell fills. Refused, naming the fold,
+    /// when the step does not combine two accumulators of the type it
+    /// answers.
+    fn lower_combine(
+        &mut self,
+        asm: &mut PolydatAssembler,
+        call: &CallExpr,
+        parts: &super::fold::FoldParts,
+        targets: &[String],
+        k: usize,
+        refuse: &dyn Fn(String) -> String,
+    ) -> Result<crate::kernel::stream::Combine, String> {
+        let span = call.span;
+        let matched = super::call_args::match_args(
+            "fold",
+            span,
+            &super::fold::fold_params(),
+            false,
+            true,
+            &call.args,
+        )?;
+        let (step, init, map) = (
+            matched[1].expect("a required parameter is matched").clone(),
+            matched[2].expect("a required parameter is matched").clone(),
+            matched[3],
+        );
+        let mut lists = Vec::new();
+        let mut elements = Vec::new();
+        for (j, ty) in parts.acc_types.iter().enumerate() {
+            let Some(list) = list_of(*ty) else {
+                return Err(refuse(format!(
+                    "its accumulator's leaf {j} is of type {ty}, and a distributed stream's \
+                     accumulators are sent as u64, i64, f64, bool or str"
+                )));
+            };
+            let name = format!("__dist_{k}_{j}");
+            asm.add_input(
+                &name,
+                zero_of(list),
+                list,
+                crate::kernel::InputKind::ExternalWrite,
+            );
+            self.input_names.push(name.clone());
+            lists.push(name);
+            elements.push(format!("__dc_{k}_{j}"));
+        }
+        // A step written as an expression over the element reads it by
+        // its name, which the combine's element then takes.
+        if let ([one], None, [element]) =
+            (elements.as_mut_slice(), map, parts.element_names.as_slice())
+            && parts.record_element.is_none()
+        {
+            *one = element.clone();
+        }
+        let text = if elements.len() == 1 {
+            format!("{} in {}", elements[0], lists[0])
+        } else {
+            format!("({}) in ({})", elements.join(", "), lists.join(", "))
+        };
+        let tree = crate::iteration::comprehension::spec::parse_comprehension_algebra(&text)
+            .map_err(|e| refuse(format!("its combine's source `{text}`: {e}")))?;
+        let source = crate::dsl::ast::ForSource::comprehension(tree, span)
+            .ok_or_else(|| refuse(format!("its combine's source `{text}` has no text form")))?;
+        let mut args = vec![
+            Arg::Positional(Expr::For(Box::new(source))),
+            Arg::Positional(step.clone()),
+            Arg::Positional(init),
+        ];
+        let mut value_outputs = Vec::new();
+        match &parts.acc {
+            Shape::Record(r) => {
+                let mut packs = super::fold::Packs {
+                    defs: Vec::new(),
+                    prefix: format!("__dist_pack_{}_", self.anon_counter),
+                };
+                self.anon_counter += 1;
+                let expr = packs.build(r, &elements, &mut 0, refuse)?;
+                let defs: String = packs.defs.concat();
+                let file = super::lexer::lex(&defs)
+                    .and_then(super::parser::parse)
+                    .map_err(|e| refuse(format!("its combine: {e}")))?;
+                self.register_local_modules(&file)
+                    .map_err(|e| refuse(format!("its combine: {e}")))?;
+                let lift = super::lexer::lex(&format!("__m := {expr}\n"))
+                    .and_then(super::parser::parse)
+                    .map_err(|e| refuse(format!("its combine: {e}")))?;
+                let Some(Statement::Binding(b)) = lift.statements.into_iter().next() else {
+                    return Err(refuse("its combine's lift does not parse".into()));
+                };
+                args.push(Arg::Named("map".into(), b.value));
+                if let [target] = targets {
+                    for (path, _) in r.leaves() {
+                        value_outputs.push(format!("{target}__{path}"));
+                    }
+                }
+            }
+            _ => value_outputs.extend(targets.first().cloned()),
+        }
+        let combine = CallExpr {
+            func: "fold".into(),
+            args,
+            span,
+        };
+        let cparts = self.fold_parts(asm, &combine).map_err(|e| {
+            refuse(format!(
+                "its source is a distributed stream, whose folds combine accumulators: its step \
+                 `{}` takes the accumulator and another of the accumulator's type and answers \
+                 the two combined, `init` is the accumulator of no element, and `map:` lifts one \
+                 element to an accumulator (the monoid form, carried_folds.md §3.12); as a \
+                 combine of two accumulators it is refused: {e}",
+                super::pprint::pp_expr(&step)
+            ))
+        })?;
+        if cparts.acc_types != parts.acc_types {
+            return Err(refuse(format!(
+                "its source is a distributed stream, whose folds combine accumulators, and its \
+                 step `{}` answers another accumulator over two of its own (carried_folds.md \
+                 §3.12)",
+                super::pprint::pp_expr(&step)
+            )));
+        }
+        Ok(crate::kernel::stream::Combine {
+            fold: cparts.program,
+            cascade_outputs: cparts.cascade,
+            inputs: lists,
+            value_outputs,
+        })
     }
 
     /// Declare the product stream a segmented fold bound to `targets`
@@ -590,6 +890,7 @@ impl Compiler {
         targets: &[String],
         parts: &super::fold::FoldParts,
         keep: usize,
+        shared: bool,
         refuse: &dyn Fn(String) -> String,
     ) -> Result<usize, String> {
         let [target] = targets else {
@@ -618,7 +919,7 @@ impl Compiler {
             } else {
                 format!("{target}__{path}")
             };
-            self.add_owned_input(asm, &kept_input, list);
+            self.add_owned_input(asm, &kept_input, list, shared);
             columns.push(ColumnDef {
                 member: path.replace("__", "."),
                 ty: *ty,
@@ -628,8 +929,8 @@ impl Compiler {
         }
         let count_input = format!("__stream_count_{target}");
         let ended_input = format!("__stream_ended_{target}");
-        self.add_owned_input(asm, &count_input, PortType::U64);
-        self.add_owned_input(asm, &ended_input, PortType::Bool);
+        self.add_owned_input(asm, &count_input, PortType::U64, shared);
+        self.add_owned_input(asm, &ended_input, PortType::Bool, shared);
         // The binding reads the kept lists: a record of lists, member by
         // member, or the one list.
         match &parts.acc {
@@ -657,6 +958,9 @@ impl Compiler {
             count_input,
             ended_input,
             producer: None,
+            shared,
+            dropped_input: None,
+            distributed: false,
         });
         Ok(self.stream_defs.streams.len() - 1)
     }
@@ -1237,6 +1541,9 @@ impl Compiler {
         let text = super::pprint::pp_expr(expr);
         let result = match acc {
             Some(acc) => acc.text(),
+            // A map that answers a record, `map: welford_of(x)`: the
+            // function answers the record its expression does.
+            None if let Some(r) = self.record_type_of(expr) => Shape::Record(r).text(),
             None => {
                 let mut probe = String::from("input cycle: u64\n");
                 for (name, ty) in names

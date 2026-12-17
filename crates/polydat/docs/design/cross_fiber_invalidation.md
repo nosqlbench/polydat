@@ -525,6 +525,50 @@ The poll runs at the first evaluation after a write
 therefore sees the register's current value, as the
 interpreter's revision check does.
 
+### 5a. The cells of a `shared` stream
+
+A `shared` stream ([carried_folds.md](carried_folds.md) §3.11) is a set
+of `shared` registers its scope owns: the kept list of each member, the
+count, the ended flag, the count of discarded contributions, and every
+slot of a carry over the stream and of a product stream such a carry
+makes. Each is an ordinary cell of the declaring kernel's scope, with
+its revision and intent bit, read by every consumer through §5.1 and
+§5.2 unchanged. What is particular to them:
+
+- **One producer per write, the stream cell.** The stream's state, its
+  inbox of published contributions and its lock are the `StreamCell`'s.
+  A write of the state (the declaring kernel's append, close or end, or
+  a contribution applied) runs under that lock and then publishes every
+  slot cell the write reached through §4's protocol, each a put
+  whatever its value.
+- **A link from each slot cell to the stream cell.** Each slot cell
+  holds, set once when the stream cell is made, the stream cell's
+  pending flag and a `Weak` reference to it (`SharedCell::link_stream`).
+  The flag is set, under the stream's lock, when a contribution enters
+  the inbox, and cleared when the inbox is drained.
+- **A read of a slot cell's value settles the inbox first**
+  (`SharedCell::settle`): when the flag is set, the reader applies the
+  inbox under the stream's lock, publishing the slot cells, before it
+  takes the value. On the compiled engines this is in `snapshot`, which
+  only the refresh of a cell whose revision moved calls; on the
+  interpreter it is in the read of a cell-bound input. The check is one
+  load of the cell's link and, for a stream's slot cell, one load of the
+  flag; the lock is taken only when the flag is set. A reader holds no
+  cell's value lock while it settles, so a settle never waits on a lock
+  its applier holds.
+- **A drop's publish moves every slot cell** (`SharedCell::touch`): the
+  revision is counted and the intent bit set with the value unchanged,
+  so every consumer's next check finds the cells moved and its read
+  settles the inbox. A commit's publish needs no touch: the commit
+  applies the inbox at once, and the apply publishes the cells.
+
+The memory ordering is §6's: the flag is stored (Release) under the
+stream's lock after the contribution is pushed, and a reader that loads
+it (Acquire) and finds it set takes the lock, under which it sees the
+inbox. A reader that finds it clear reads the cells as they stand, and
+a contribution published after its load is applied by a later read or
+write.
+
 ---
 
 ## 6. Memory ordering
