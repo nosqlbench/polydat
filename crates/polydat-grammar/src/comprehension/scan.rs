@@ -306,7 +306,10 @@ pub struct Placeholder {
 /// reading. A character that makes a placeholder beside it part of a
 /// larger token is a letter, a digit, `_`, `.`, a brace, a quote or a
 /// backslash; a range's `..` (and `..=`) is an operator, not a path's
-/// dot, so `0..{n}` and `{a}..{b}` stand alone.
+/// dot, so `0..{n}` and `{a}..{b}` stand alone. A path's dot joins across
+/// whitespace, as the language reads `xs . n` as `xs.n`
+/// (polydat_grammar.md §11.1): `{n}` in `xs. {n}` stands in a member's
+/// place, as in `xs.{n}`, and is no operand.
 // Inlined across crates: an evaluation of a source binds its operands
 // through it (`polydat-core`'s `kernel::interp::bind_operands`), and a
 // call that is not costs a fold over a list wire instructions per cycle.
@@ -372,13 +375,21 @@ pub fn placeholders(text: &str) -> Vec<Placeholder> {
         let Some(close) = close else {
             break;
         };
-        let before = match text[..i].strip_suffix("..") {
-            Some(_) => None,
-            None => text[..i].chars().next_back(),
+        let (head, tail) = (&text[..i], &text[close + 1..]);
+        let (lean_head, lean_tail) = (head.trim_end(), tail.trim_start());
+        let before = if lean_head.ends_with("..") {
+            None
+        } else if lean_head.ends_with('.') {
+            Some('.')
+        } else {
+            head.chars().next_back()
         };
-        let after = match text[close + 1..].strip_prefix("..") {
-            Some(_) => None,
-            None => text[close + 1..].chars().next(),
+        let after = if lean_tail.starts_with("..") {
+            None
+        } else if lean_tail.starts_with('.') {
+            Some('.')
+        } else {
+            tail.chars().next()
         };
         out.push(Placeholder {
             span: i..close + 1,
@@ -428,6 +439,11 @@ mod tests {
         assert_eq!(read("{t_{n}}"), own(&[("{t_{n}}", true)]));
         assert_eq!(read("pre_{size}"), own(&[("{size}", false)]));
         assert_eq!(read("{a}.{b}"), own(&[("{a}", false), ("{b}", false)]));
+        // A path's dot joins across whitespace; a range's dots do not.
+        assert_eq!(read("xs. {n}"), own(&[("{n}", false)]));
+        assert_eq!(read("xs .{n}"), own(&[("{n}", false)]));
+        assert_eq!(read("{a} . {b}"), own(&[("{a}", false), ("{b}", false)]));
+        assert_eq!(read("{lo} .. {hi}"), own(&[("{lo}", true), ("{hi}", true)]));
         assert_eq!(read("'t_{x}', {y}"), own(&[("{y}", true)]));
         assert_eq!(read(r"\{n\}"), own(&[]));
         assert_eq!(read("{}"), own(&[("{}", false)]));

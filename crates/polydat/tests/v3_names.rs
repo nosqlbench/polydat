@@ -236,3 +236,96 @@ fn a_scope_name_bound_to_none_reads_none() {
         assert_eq!(ks, vec![1], "{engine}");
     }
 }
+
+/// A program with a vector `xs` and a number `n`, then `line`.
+fn over_xs_and_n(line: &str) -> String {
+    format!("input cycle: u64\nxs := [1, 2, 3]\nn := 1\n{line}\n")
+}
+
+/// A placeholder after a path's dot stands in a member's place, with
+/// whitespace between them or not, as the language reads `xs . n` as
+/// `xs.n` (polydat_grammar.md §11.1): it is no whole operand, so V3
+/// reads no member wire of it (`xs__n`), and a source that holds one is
+/// refused as the syntax error it is, naming the text as written, as
+/// `xs.{n}` is.
+#[test]
+fn a_placeholder_after_a_path_s_dot_is_no_member_read() {
+    // A fold's source, refused where `sum_of` builds its fold, and the
+    // parser's complaint: an identifier after a name's dot, an
+    // expression where a placeholder opens the text.
+    let fold = |source: &str, expected: &str| {
+        (
+            over_xs_and_n(&format!(
+                "s := sum_of(for x in vec_tail({source}), map: to_f64(_))"
+            )),
+            format!(
+                "in `sum_of` called at line 4, col 6: reducers.polydat line 161, col 10: \
+                 `fold`: its source `for x in vec_tail({source})`: element 'x': cannot type \
+                 generator `vec_tail({source})`: expected {expected}, got `{{` at line 4, \
+                 col 13 (comprehension_forms.md §9.5.5)"
+            ),
+        )
+    };
+    let traversal = |source: &str, expected: &str| {
+        (
+            over_xs_and_n(&format!("for x in {source} {{\n    s := u64_add(x, 1)\n}}")),
+            format!(
+                "`for x in {source}` at line 4, col 1: element 'x': cannot type generator \
+                 `{source}`: expected {expected}, got `{{` at line 4, col 1"
+            ),
+        )
+    };
+    let mut cases = Vec::new();
+    for source in ["xs. {n}", "xs.{n}", "xs .{n}", "xs . {n}"] {
+        cases.push(fold(source, "identifier"));
+        cases.push(traversal(source, "identifier"));
+        cases.push(traversal(&format!("xs[{source}]"), "identifier"));
+    }
+    for source in ["{xs}.{n}", "{xs} . {n}"] {
+        cases.push(fold(source, "expression"));
+        cases.push(traversal(source, "expression"));
+    }
+    for engine in engines() {
+        for (src, want) in &cases {
+            assert_eq!(&refusal(src, engine, false), want, "{engine}\n{src}");
+        }
+    }
+}
+
+/// The same placeholder in a predicate is refused at build, naming the
+/// predicate as written and no wire the compiler made, with whitespace
+/// around the dot or not. A bare `xs. n` is the member read `xs.n` it
+/// spells, refused as `xs` has no member `n`.
+#[test]
+fn a_placeholder_after_a_path_s_dot_in_a_predicate_names_what_is_written() {
+    for engine in engines() {
+        for operand in ["xs. {n}", "xs.{n}", "xs .{n}", "xs . {n}", "{xs} . {n}"] {
+            let src = over_xs_and_n(&format!(
+                "for x in xs where {{x}} > {operand} {{\n    s := u64_add(x, 1)\n}}"
+            ));
+            let err = refusal(&src, engine, false);
+            assert!(
+                err.starts_with(&format!(
+                    "`for x in xs where {{x}} > {operand}` at line 4, col 1: the predicate \
+                     `{{x}} > {operand}` is no expression: expected identifier"
+                )),
+                "{engine}: {err}"
+            );
+            assert!(
+                !err.contains("__") && !err.contains("operand"),
+                "{engine}: {err}"
+            );
+        }
+        for source in ["xs. n", "xs . n"] {
+            let src = over_xs_and_n(&format!("for x in {source} {{\n    s := u64_add(x, 1)\n}}"));
+            assert_eq!(
+                refusal(&src, engine, false),
+                format!(
+                    "`for x in {source}` at line 4, col 1: `xs.n`: `xs` is neither a record \
+                     nor a cursor in this scope, so it has no `n`"
+                ),
+                "{engine}"
+            );
+        }
+    }
+}

@@ -705,7 +705,10 @@ it stands:
   read that nothing binds is refused at build (§5 V3), beside a
   placeholder as alone.
 - **Anything else substitutes text.** A placeholder that is part of a
-  larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
+  larger token (`pre_{size}`, `{a}.{b}`, `{n}k`; a path's dot joins
+  across whitespace, as the language reads `xs . n` as `xs.n`, so
+  `{n}` in `xs. {n}` is in a member's place as in `xs.{n}`, and no
+  operand) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's
   text into the source, which is then read.
 

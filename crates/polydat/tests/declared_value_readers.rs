@@ -278,30 +278,14 @@ fn debug_repr_writes_the_declared_value() {
     }
 }
 
-thread_local! {
-    /// The `log_*` lines logged on this thread since the last
-    /// [`take_logged`].
-    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Route the audit log through a sink that keeps each `log_*` line on
-/// the thread that logs it. Installed once for the process; nextest
-/// runs each test in a process of its own.
-fn capture_log() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        polydat::library::support::audit::set_log_fn(|_, msg| {
-            if msg.starts_with("log_") {
-                LOGGED.with(|l| l.borrow_mut().push(msg.to_string()));
-            }
-        });
-    });
-}
-
-/// The `log_*` lines logged on this thread since the last call, sorted.
+/// The `log_*` lines logged on this thread since the last call, sorted,
+/// read through the suite's one capturing audit sink
+/// ([`take_lines`](crate::common::audit_capture::take_lines)).
 fn take_logged() -> Vec<String> {
-    capture_log();
-    let mut lines = LOGGED.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let mut lines: Vec<String> = crate::common::audit_capture::take_lines()
+        .into_iter()
+        .filter(|line| line.starts_with("log_"))
+        .collect();
     lines.sort();
     lines
 }

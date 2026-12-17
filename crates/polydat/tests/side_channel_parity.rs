@@ -18,7 +18,7 @@
 //! The side channel here is `emit_row`, which pushes one row per run
 //! onto a thread-local buffer, so the rows drained after a call are the
 //! runs that call caused, or `log_info`, whose value is the value it is
-//! given, of whatever type, and whose lines this binary counts on the
+//! given, of whatever type, and whose lines this test counts on the
 //! thread that logs them. Each test drives every engine through one
 //! script of writes and reads and compares the counts, call by call,
 //! with the counts the rule gives.
@@ -66,32 +66,16 @@ fn engines() -> Vec<Engine> {
     all
 }
 
-thread_local! {
-    /// The `log_info` lines logged on this thread since the last
-    /// [`runs`].
-    static LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Route the audit log through a sink that counts each `log_info` line
-/// on the thread that logs it, and writes every line to stderr as the
-/// default sink does. Installed once for the process.
-fn count_log_info() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        polydat::library::support::audit::set_log_fn(|_, msg| {
-            if msg.starts_with("log_info:") {
-                LOGGED.with(|n| n.set(n.get() + 1));
-            }
-            eprintln!("{msg}");
-        });
-    });
-}
-
 /// The rows emitted and the `log_info` lines logged on this thread
-/// since the last call: the runs of the side channel in between.
+/// since the last call: the runs of the side channel in between. The
+/// lines are read through the suite's one capturing audit sink
+/// ([`take_lines`](crate::common::audit_capture::take_lines)).
 fn runs() -> usize {
-    count_log_info();
-    polydat::library::emit::take_rows().len() + LOGGED.with(|n| n.replace(0))
+    let logged = crate::common::audit_capture::take_lines()
+        .iter()
+        .filter(|line| line.starts_with("log_info:"))
+        .count();
+    polydat::library::emit::take_rows().len() + logged
 }
 
 /// One call a host makes, and the runs of the side channel it causes.
