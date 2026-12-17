@@ -31,7 +31,9 @@
 //!   `ewma_of`, `any_of`, `all_of`, Welford's and Kahan's steps), a
 //!   module parameter of the comprehension type `for`, folds over
 //!   zipped list wires, a record's members and a list literal beside
-//!   them, and a fold and the reducers, over a `for` ending in a
+//!   them, folds whose source reads a placeholder inside an expression
+//!   beside a bare name, a slice with bare bounds and a composed name,
+//!   and a fold and the reducers, over a `for` ending in a
 //!   `where` or an order, as the operand of a binary and a unary
 //!   operator, under a cast and a member access, as a call's argument
 //!   and as a list's element, each against its value written out;
@@ -526,6 +528,31 @@ const FOLDS: &[Form] = &[
         "fo_oa := max(to_f64(@N@ * (@N@ - 1) / 2), 0.5)\n\
          fo_ol := [min(@N@, 2), @X@, 4]\n",
         &["fo_oa", "fo_ol"],
+    ),
+    // A fold's source that reads a placeholder inside an expression
+    // beside a bare name, a slice whose bounds are bare names, and a
+    // composed name (comprehension_forms.md §3.1.5), each against its
+    // value computed by the list nodes.
+    inlined(
+        "a fold over a placeholder inside a source's expression, a bare slice and a composed name",
+        "fo_xs := [(@X@) % 7, 2, 3, 4, 5, 6]\n\
+         fo_lo := (@X@) % 2\n\
+         fo_kc := \"a\"\n\
+         fo_c_a := [@X@, 4]\n\
+         fo_cn(n: u64, x: dyn) -> (n: u64) := {\n    n := n + 1\n}\n\
+         fo_pa := sum_of(for x in vec_tail(fo_xs, {fo_n}), map: to_f64(_))\n\
+         fo_pb := sum_of(for x in fo_xs[{fo_lo}..{fo_n}], map: to_f64(_))\n\
+         fo_pc := sum_of(for x in fo_xs[fo_lo..fo_n], map: to_f64(_))\n\
+         fo_pd := count_of(for x in vec_tail(fo_xs, {fo_n} - 1), map: to_f64(_))\n\
+         fo_pe := fold(for x in {fo_c_{fo_kc}}, fo_cn, 0)\n",
+        "fo_xs := [(@X@) % 7, 2, 3, 4, 5, 6]\n\
+         fo_lo := (@X@) % 2\n\
+         fo_pa := to_f64(vec_sum_u64(vec_tail(fo_xs, fo_n)))\n\
+         fo_pb := to_f64(vec_sum_u64(fo_xs[fo_lo..fo_n]))\n\
+         fo_pc := to_f64(vec_sum_u64(fo_xs[fo_lo..fo_n]))\n\
+         fo_pd := vec_len_u64(vec_tail(fo_xs, fo_n - 1))\n\
+         fo_pe := 2\n",
+        &["fo_pa", "fo_pb", "fo_pc", "fo_pd", "fo_pe"],
     ),
     form(
         "a module parameter of the comprehension type `for`",

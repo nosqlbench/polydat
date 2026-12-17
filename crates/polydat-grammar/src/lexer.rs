@@ -1331,11 +1331,11 @@ fn begins_clause(chars: &[char], at: usize) -> bool {
 }
 
 /// Length of a placeholder starting at `pos`, if the text there is
-/// one: `{identifier}`, or a composed name whose parts are themselves
-/// placeholders, `{limit_{k}}` (comprehension_forms.md §3.1.5). A
-/// block's brace is followed by whitespace or a statement, never by a
-/// name and a closing brace alone.
-fn placeholder_len(chars: &[char], pos: usize) -> Option<usize> {
+/// one: `{identifier}`, a member path `{rec.xs}`, or a composed name
+/// whose parts are themselves placeholders, `{limit_{k}}`
+/// (comprehension_forms.md §3.1.5). A block's brace is followed by
+/// whitespace or a statement, never by a name and a closing brace alone.
+pub(crate) fn placeholder_len(chars: &[char], pos: usize) -> Option<usize> {
     let mut i = pos + 1;
     let first = *chars.get(i)?;
     if !(first.is_ascii_alphabetic() || first == '_' || first == '{') {
@@ -1343,7 +1343,7 @@ fn placeholder_len(chars: &[char], pos: usize) -> Option<usize> {
     }
     loop {
         match chars.get(i)? {
-            c if c.is_ascii_alphanumeric() || *c == '_' => i += 1,
+            c if c.is_ascii_alphanumeric() || *c == '_' || *c == '.' => i += 1,
             '{' => i += placeholder_len(chars, i)?,
             '}' => return Some(i + 1 - pos),
             _ => return None,

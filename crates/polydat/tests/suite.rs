@@ -185,6 +185,8 @@ mod panic_reporting;
 mod permutation_compare;
 #[path = "placeholder_operands.rs"]
 mod placeholder_operands;
+#[path = "placeholder_source_reads.rs"]
+mod placeholder_source_reads;
 #[path = "polydat_examples_test.rs"]
 mod polydat_examples_test;
 #[path = "polydat_files_test.rs"]

@@ -3048,6 +3048,12 @@ pub(super) struct Compiler {
     /// included ([`outer_projection_wires`](super::traversal::outer_projection_wires)):
     /// those a module's parent has are cascaded into the module.
     pub(super) outer_projection_wires: Vec<String>,
+    /// The names the program's comprehensions read, its `for` forms'
+    /// included, with every name of a module's parent a composed name
+    /// among them can spell ([`scope_reads`](super::traversal::scope_reads)):
+    /// those the parent has are cascaded into the module, as a binding's
+    /// reads are.
+    pub(super) outer_source_reads: std::collections::BTreeSet<String>,
     /// The `type` aliases this scope sees, by name: each one's record
     /// members (type_system.md §8). A scope's own declarations, over
     /// those of the scopes around it.
@@ -3542,6 +3548,7 @@ impl Compiler {
             enclosing: None,
             infer_coordinates: false,
             outer_projection_wires: Vec::new(),
+            outer_source_reads: std::collections::BTreeSet::new(),
             type_aliases: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
             record_outputs: std::collections::HashMap::new(),
@@ -4347,8 +4354,14 @@ impl Compiler {
                     ));
                 }
             }
-            let (mut child, mut cascade) =
-                child_file(f, &comprehension, &elements, &outer_type, &known)?;
+            let (mut child, mut cascade) = child_file(
+                f,
+                &comprehension,
+                &elements,
+                &outer_type,
+                &known,
+                &self.scope_names(&|n| outer_type(n).is_some()),
+            )?;
             for (name, _) in cascade.iter_mut() {
                 if let Some(dotted) = scope_name(name).filter(|scoped| scoped != name) {
                     for stmt in child.statements.iter_mut() {
@@ -4886,6 +4899,23 @@ impl Compiler {
                 // parent's cursor is the parent's wire, through an extern
                 // too.
                 Some(enclosing) => {
+                    // So does a comprehension of the module: what its
+                    // sources and predicates read of the parent, beside a
+                    // placeholder or composed from one, reaches it as a
+                    // binding's read does.
+                    let mut undeclared = undeclared;
+                    let declared = declared_names(&canonical, &self.input_names);
+                    let mut reads =
+                        super::traversal::scope_reads(&canonical.statements, enclosing.names());
+                    reads.extend(self.outer_source_reads.iter().cloned());
+                    for name in reads {
+                        if enclosing.has(&name)
+                            && !declared.contains(&name)
+                            && !undeclared.contains(&name)
+                        {
+                            undeclared.push(name);
+                        }
+                    }
                     if !self.infer_coordinates {
                         let unknown: Vec<String> = undeclared
                             .iter()
@@ -5404,6 +5434,10 @@ fn compile_file_with<K: Built>(
         &file.statements,
         &super::traversal::body_declared(&file.statements, &[]),
     );
+    if let Some(enclosing) = compiler.enclosing.clone().filter(|e| e.resolves_names()) {
+        compiler.outer_source_reads =
+            super::traversal::scope_reads(&file.statements, enclosing.names());
+    }
     // A producer's source is evaluated in the scope of this file's
     // constants, as a traversal's is; the assembly sets them again from
     // the canonical file.

@@ -1113,6 +1113,32 @@ impl Compiler {
                 reads.push((read.name, ty));
             }
         }
+        // A composed name (`{t_{n}}`) is known only once its leaves are
+        // read, so every wire of the scope it can spell is read too, as a
+        // tile's projection and a `for` statement read them
+        // (comprehension_forms.md §3.1.5).
+        let scope: Vec<&str> = self
+            .all_names
+            .iter()
+            .map(String::as_str)
+            .chain(asm.input_names())
+            .collect();
+        for name in
+            super::traversal::composed_reads(comprehension.tree(), scope.into_iter(), &|n| {
+                type_of(asm, n).is_some()
+            })
+        {
+            if reads.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            if let Some(ty) = type_of(asm, &name)
+                && let Some(wire) = scope_name(asm, &name)
+            {
+                wires.push(wire_of(self, &wire));
+                wire_types.push(ty);
+                reads.push((name, ty));
+            }
+        }
         for (name, ty) in &cascade {
             wires.push(WireRef::node(name));
             wire_types.push(*ty);

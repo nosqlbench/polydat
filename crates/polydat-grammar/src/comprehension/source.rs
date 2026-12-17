@@ -335,7 +335,8 @@ impl Source {
         self.names_by(crate::refs::referenced_names)
     }
 
-    /// [`Self::referenced_names`], each expression's names read by `read`.
+    /// [`Self::referenced_names`], each expression's names read by `read`
+    /// ([`expression_names`]).
     fn names_by(
         &self,
         read: fn(&str) -> std::collections::BTreeSet<String>,
@@ -363,12 +364,11 @@ impl Source {
                                 out.insert(operand.to_string());
                                 continue;
                             }
-                            out.extend(read(operand));
+                            out.extend(expression_names(operand, read));
                         }
                     }
-                    None => out.extend(read(expr)),
+                    None => out.extend(expression_names(expr, read)),
                 }
-                crate::refs::collect_string_interpolation_refs(expr, &mut out);
             }
             Source::Literal { .. }
             | Source::IntRange { .. }
@@ -389,10 +389,21 @@ impl Source {
     /// A projection, the whole source (`rows.partitions`) or inside its
     /// expression (`p.xs[1..]`), reads the wire its levels flatten to
     /// ([`whole_projection`], [`crate::refs::source_reads`]), not the
-    /// name the projection is taken of.
+    /// name the projection is taken of, and so does a whole placeholder
+    /// of a member path (`{rec.xs}`). A placeholder inside an expression
+    /// reads as the bare name does, and the names beside it as they read
+    /// without it: `vec_tail(xs, {n})` reads `n`
+    /// and `xs`.
     pub fn names_read(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match self {
+            // A whole placeholder of a member path (`{rec.xs}`) reads the
+            // wire the path flattens to, as the bare path does.
+            Source::WorkloadParamList { name, .. } if is_name_path(name) && name.contains('.') => {
+                if let Some(projection) = whole_projection(name) {
+                    out.insert(projection.wire());
+                }
+            }
             Source::WorkloadParamList { name, .. } => {
                 crate::refs::collect_string_interpolation_refs(&format!("{{{name}}}"), &mut out);
             }
@@ -561,6 +572,74 @@ pub fn range_operand_spans(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
     Some(spans)
 }
 
+/// The name a placeholder that is no name of the language is read as
+/// while a source's expression is parsed for the names it reads
+/// ([`expression_names`]). No name of a program begins with `__`.
+const PLACEHOLDER_MARK: &str = "__placeholder";
+
+/// The names the source expression `text` reads, each expression of it
+/// read by `read` (comprehension_forms.md §3.1.5): its placeholders
+/// stand outside the expression grammar, so each is read first and the
+/// text parsed without it, and the names beside a placeholder are read
+/// as they are without one.
+///
+/// A placeholder that is a whole operand of a name (`{n}` in
+/// `vec_tail(xs, {n})`, `{rec.n}`) reads exactly as the bare name does,
+/// so it is parsed as that name. Any other placeholder (a composed name
+/// `{t_{n}}`, one beside a larger token `pre_{size}`) reads its leaves,
+/// and the name it composes is known only when the leaves are bound, so
+/// it is parsed as a name of none and reads only its leaves. A
+/// placeholder inside a string literal is read by the string's own
+/// rule, as the expression grammar reads one.
+fn expression_names(
+    text: &str,
+    read: fn(&str) -> std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    // A text with no brace holds no placeholder, and is not scanned for
+    // one: a source's names are asked for each time it is evaluated.
+    let found = if text.contains('{') {
+        super::scan::placeholders(text)
+    } else {
+        Vec::new()
+    };
+    if found.is_empty() {
+        let mut out = read(text);
+        crate::refs::collect_string_interpolation_refs(text, &mut out);
+        return out;
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let mut parsed = String::with_capacity(text.len());
+    let mut at = 0;
+    for placeholder in found {
+        parsed.push_str(&text[at..placeholder.span.start]);
+        let written = &text[placeholder.span.clone()];
+        let body = written[1..written.len() - 1].trim();
+        if placeholder.whole && is_name_path(body) {
+            parsed.push_str(body);
+        } else {
+            crate::refs::collect_string_interpolation_refs(written, &mut out);
+            parsed.push_str(PLACEHOLDER_MARK);
+        }
+        at = placeholder.span.end;
+    }
+    parsed.push_str(&text[at..]);
+    out.extend(
+        read(&parsed)
+            .into_iter()
+            .filter(|name| !name.contains(PLACEHOLDER_MARK)),
+    );
+    // What a placeholder inside a string literal reads.
+    crate::refs::collect_string_interpolation_refs(&parsed, &mut out);
+    out
+}
+
+/// Whether a placeholder's body is a name: an identifier, or a dotted
+/// path of identifiers (`rec.xs`), which reads the wire its levels
+/// flatten to as the bare path does.
+fn is_name_path(body: &str) -> bool {
+    !body.is_empty() && body.split('.').all(is_name)
+}
+
 /// Whether `text` is one identifier, and no keyword literal.
 fn is_name(text: &str) -> bool {
     let mut chars = text.chars();
@@ -676,6 +755,44 @@ mod tests {
         assert_eq!(parts("concat(1..3, 7..9)"), None);
         assert_eq!(parts("\"a..b\""), None);
         assert_eq!(parts("fib(n)"), None);
+    }
+
+    /// A placeholder inside an expression reads its name as the bare
+    /// name does, and the names beside it are read as they are without
+    /// it; a member path reads its wire; a composed name and a
+    /// placeholder beside a larger token read their leaves alone; a
+    /// placeholder inside a string reads by the string's rule.
+    #[test]
+    fn a_placeholder_in_an_expression_reads_as_the_bare_name_does() {
+        let names = |expr: &str| {
+            Source::Generator {
+                expr: expr.into(),
+                cardinality_hint: None,
+            }
+            .names_read()
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(names("vec_tail(xs, {n})"), names("vec_tail(xs, n)"));
+        assert_eq!(names("vec_tail(xs, {n})"), ["n", "xs"]);
+        assert_eq!(names("xs[{lo}..{hi}]"), ["hi", "lo", "xs"]);
+        assert_eq!(names("vec_tail(xs, {n} + m)"), ["m", "n", "xs"]);
+        assert_eq!(names("vec_tail(xs, {rec.n})"), ["rec__n", "xs"]);
+        assert_eq!(names("vec_tail(xs, rec.n)"), ["rec__n", "xs"]);
+        assert_eq!(names("vec_tail({t_{k}}, n)"), ["k", "n"]);
+        assert_eq!(names("vec_tail(pre_{size}, n)"), ["n", "size"]);
+        assert_eq!(names("str_len(\"a_{w}\") + {n}"), ["n", "w"]);
+        assert_eq!(
+            names_of(Source::WorkloadParamList {
+                name: "rec.xs".into(),
+                len_hint: None,
+            }),
+            ["rec__xs"]
+        );
+    }
+
+    fn names_of(s: Source) -> Vec<String> {
+        s.names_read().into_iter().collect()
     }
 
     /// A bare name a range's bound or step reads is a name the source

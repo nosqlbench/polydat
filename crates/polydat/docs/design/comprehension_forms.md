@@ -669,20 +669,41 @@ it stands:
   A fold's program also reads each source's text once, when it is
   built, into the form the reading above takes for it on every
   evaluation (`iteration::comprehension::eval::ResolvedSource`): a name,
-  bare or a whole placeholder of a plain name; a projection; a range,
-  with its bounds' and step's expressions; a named generator, with its
+  bare or a whole placeholder of a plain name; a projection, bare or a
+  whole placeholder of a member path (`{rec.xs}`); a range, with its
+  bounds' and step's expressions; a named generator, with its
   arguments' expressions; any other expression, with the bare names it
-  reads. An evaluation runs from the form: it reads the names, writes
-  each expression's operands and pulls, and holds a list it reads whole
-  by the list. A text with a placeholder that substitutes text
-  (`pre_{size}`), whose form can change with the value, a placeholder
-  inside an expression, a quoted string, a list, the cursor form, a set
-  operator, a sequencer and a partition call keep the reading above. The
+  reads; and each of these with its placeholders that are whole
+  operands of names (`vec_tail(vals, {n})`, `0..{n}`, `fib({n})`), the
+  form of the text with each written as the bare name it reads, so it
+  costs what the bare text costs. A placeholder whose bare name would
+  read otherwise (`{inf}`, a callee's place) keeps the reading above.
+  An evaluation runs from
+  the form: it reads the names, writes each expression's operands and
+  pulls, and holds a list it reads whole by the list. A text with a
+  placeholder that substitutes text (`pre_{size}`) or composes a name
+  (`{t_{n}}`), whose form can change with the value, a quoted string, a
+  list, the cursor form, a set operator, a sequencer and a partition
+  call keep the reading above. The
   form makes the reading's choice on every input: where the reading
   would answer anything but values (a read of None, a refusal), the
   reading itself evaluates the source, so what it reports is unchanged,
   and a build with debug assertions evaluates every source both ways and
   holds them equal.
+
+  The names a source reads are known when the program is built
+  (`Source::names_read`), and a placeholder changes none of them: a
+  whole operand of a name reads that name, and the names beside it in
+  the expression are read as they are without it, so
+  `vec_tail(vals, {n})` reads `vals` and `n` as `vec_tail(vals, n)`
+  does, and a bare name after a range's `..` inside a slice
+  (`vals[lo..hi]`) is a name of its own. A composed name reads its
+  leaves, and every name of the scope it can spell is read too (a
+  `fold`'s, a producer's, a `for` statement's and a tile's alike, and a
+  `for` body's and a scope module's from the scope around them), since
+  the name it composes is known only when the leaves are bound. A name
+  read that nothing binds is refused at build (§5 V3), beside a
+  placeholder as alone.
 - **Anything else substitutes text.** A placeholder that is part of a
   larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's

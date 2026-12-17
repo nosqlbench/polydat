@@ -1127,6 +1127,157 @@ pub(super) fn body_declared(
     names
 }
 
+/// `{name}` placeholders in comprehension text.
+pub(super) fn placeholder_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > start && chars.get(j) == Some(&'}') {
+                out.push(chars[start..j].iter().collect());
+                i = j;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A composed name in comprehension text (`{a_{b}}`,
+/// comprehension_forms.md §3.1.5): a placeholder holding placeholders.
+pub(super) struct ComposedName {
+    /// The text between its outer braces, `a_{b}`.
+    pub(super) text: String,
+    /// The literal text around the placeholders directly inside it:
+    /// `["a_", ""]` for `{a_{b}}`, `["t_", "_", "_vals"]` for
+    /// `{t_{a}_{b}_vals}`.
+    parts: Vec<String>,
+}
+
+impl ComposedName {
+    /// Whether this composition can spell `name`: its parts in order,
+    /// with something between each two.
+    pub(super) fn spells(&self, name: &str) -> bool {
+        let (Some(first), Some(last)) = (self.parts.first(), self.parts.last()) else {
+            return false;
+        };
+        if !name.starts_with(first.as_str()) || name.len() < first.len() + last.len() {
+            return false;
+        }
+        let mut rest = &name[first.len()..];
+        for part in &self.parts[1..self.parts.len() - 1] {
+            match rest.find(part.as_str()) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
+            }
+        }
+        rest.len() >= last.len() && rest.ends_with(last.as_str())
+    }
+}
+
+/// The composed names in `text`, outermost first.
+pub(super) fn composed_names(text: &str) -> Vec<ComposedName> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '{' {
+            i += 1;
+            continue;
+        }
+        let (mut depth, mut j) = (0usize, i);
+        let mut parts = vec![String::new()];
+        while j < chars.len() {
+            match chars[j] {
+                '{' => {
+                    depth += 1;
+                    if depth == 2 {
+                        parts.push(String::new());
+                    }
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                c if depth == 1 => parts.last_mut().expect("a part").push(c),
+                _ => {}
+            }
+            j += 1;
+        }
+        if parts.len() > 1 && j < chars.len() {
+            out.push(ComposedName {
+                text: chars[i + 1..j].iter().collect(),
+                parts,
+            });
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// The names of a scope that the composed names of `c`'s sources read
+/// (polytile.md §5.4, comprehension_forms.md §3.1.5): each leaf the
+/// scope has (`has`) that is not an element of `c`, and every name of
+/// `scope` a composition can spell, which the comprehension reads by
+/// name once its leaves are bound, as a `for` captures them when its
+/// traversal opens. Empty when no source is composed. A compiler-internal
+/// `__` name is never spelled.
+pub(super) fn composed_reads<'a>(
+    c: &crate::iteration::comprehension::Comprehension,
+    scope: impl Iterator<Item = &'a str>,
+    has: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    use crate::iteration::comprehension::Comprehension as K;
+    fn sources(c: &K, out: &mut Vec<String>) {
+        match c {
+            K::Clause {
+                source: Source::WorkloadParamList { name, .. },
+                ..
+            } => out.push(format!("{{{name}}}")),
+            K::Clause {
+                source: Source::Generator { expr, .. },
+                ..
+            } => out.push(expr.clone()),
+            K::Clause { .. } => {}
+            K::Cartesian { children } | K::Zip { children, .. } | K::Union { children } => {
+                children.iter().for_each(|ch| sources(ch, out))
+            }
+            K::Filter { child, .. } | K::Order { child, .. } => sources(child, out),
+        }
+    }
+    let mut texts = Vec::new();
+    sources(c, &mut texts);
+    let composed: Vec<ComposedName> = texts.iter().flat_map(|t| composed_names(t)).collect();
+    if composed.is_empty() {
+        return Vec::new();
+    }
+    let elements = c.coordinate_names();
+    let mut out: Vec<String> = Vec::new();
+    for name in &composed {
+        for leaf in placeholder_names(&format!("{{{}}}", name.text)) {
+            if !elements.contains(&leaf) && has(&leaf) {
+                out.push(leaf);
+            }
+        }
+    }
+    for wire in scope.filter(|n| !n.starts_with("__")) {
+        if composed.iter().any(|n| n.spells(wire)) && has(wire) {
+            out.push(wire.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Wires a tile's holes and branch conditions reference.
 fn tile_references(pieces: &[super::ast::TilePiece], out: &mut BTreeSet<String>) {
     use super::ast::TilePiece;
@@ -1248,6 +1399,92 @@ fn body_references(body: &[Statement], out: &mut BTreeSet<String>) {
             | Statement::ModuleDef(_)
             | Statement::Pragma { .. }
             | Statement::TypeDef(_) => {}
+        }
+    }
+}
+
+/// The names `body` reads from the scope it is built under, the names
+/// its comprehensions read among them ([`body_references`]): a
+/// producer's, a `fold`'s, a `for` statement's and a tile projection's
+/// sources and predicates, at any depth, and every name of `scope` that
+/// a composed name among them can spell (comprehension_forms.md
+/// §3.1.5). A module built under a parent reads these from the parent as
+/// it reads the names its bindings read.
+pub(super) fn scope_reads<'a>(
+    body: &[Statement],
+    scope: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    body_references(body, &mut out);
+    let mut texts = Vec::new();
+    body_source_texts(body, &mut texts);
+    let composed: Vec<ComposedName> = texts.iter().flat_map(|t| composed_names(t)).collect();
+    if !composed.is_empty() {
+        out.extend(
+            scope
+                .filter(|n| !n.starts_with("__") && composed.iter().any(|c| c.spells(n)))
+                .map(str::to_string),
+        );
+    }
+    out
+}
+
+/// The text of every comprehension source a body holds, at any depth: a
+/// producer's and a `fold`'s in a binding, a nested `for` statement's
+/// and its body's, and a tile projection's and its body's. A composed
+/// name among them reads the wires it can spell from the scope the body
+/// opens in ([`child_file`]).
+fn body_source_texts(body: &[Statement], out: &mut Vec<String>) {
+    fn expression(expr: &Expr, out: &mut Vec<String>) {
+        match expr {
+            Expr::For(source) => out.push(source.to_text()),
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                    expression(e, out);
+                }
+            }
+            Expr::BinOp(l, _, r) => {
+                expression(l, out);
+                expression(r, out);
+            }
+            Expr::UnaryNeg(e, _)
+            | Expr::UnaryBitNot(e, _)
+            | Expr::Cast(e, _, _)
+            | Expr::Member { base: e, .. } => expression(e, out),
+            Expr::ArrayLit(items, _) => items.iter().for_each(|e| expression(e, out)),
+            _ => {}
+        }
+    }
+    fn pieces(ps: &[super::ast::TilePiece], out: &mut Vec<String>) {
+        use super::ast::TilePiece;
+        for piece in ps {
+            match piece {
+                TilePiece::Static(_) | TilePiece::Hole(_) => {}
+                TilePiece::Projection { source, body, .. } => {
+                    out.push(source.to_text());
+                    pieces(body, out);
+                }
+                TilePiece::Branch {
+                    then, otherwise, ..
+                } => {
+                    pieces(then, out);
+                    if let Some(o) = otherwise {
+                        pieces(o, out);
+                    }
+                }
+            }
+        }
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Binding(b) => expression(&b.value, out),
+            Statement::For(f) => {
+                out.push(f.source.to_text());
+                body_source_texts(&f.body, out);
+            }
+            Statement::Tile(t) => pieces(&t.pieces, out),
+            _ => {}
         }
     }
 }
@@ -1441,13 +1678,16 @@ pub(super) fn projection_reads(statements: &[Statement]) -> BTreeSet<String> {
 /// answers its expression, the parent's consts inlined) is not
 /// cascaded: the body declares it as that `const`, so it is known when
 /// the body is built too, and a constant parameter in the body takes it.
-/// Returns the file and the cascade list.
+/// A composed name a comprehension of the body reads cascades every name
+/// of `scope`, the names of the scope the traversal opens in, that it can
+/// spell. Returns the file and the cascade list.
 pub fn child_file(
     f: &ForStmt,
     comprehension: &Comprehension,
     elements: &[(String, PortType)],
     type_of: &dyn Fn(&str) -> Option<PortType>,
     known: &dyn Fn(&str) -> Option<Expr>,
+    scope: &[String],
 ) -> Result<(PolydatFile, Vec<(String, PortType)>), String> {
     // §7: a body may not declare a coordinate other than `cycle`.
     for stmt in &f.body {
@@ -1472,6 +1712,20 @@ pub fn child_file(
     // the body reads an enclosing cursor's `partitions` as its own
     // expressions and nested traversals name it.
     referenced.extend(outer_projection_wires(&f.body, &declared));
+    // A composed name a comprehension of the body reads (`{t_{n}}`) is
+    // known only once its leaves are bound, so every name of the scope it
+    // can spell cascades (comprehension_forms.md §3.1.5).
+    let mut texts = Vec::new();
+    body_source_texts(&f.body, &mut texts);
+    let composed: Vec<ComposedName> = texts.iter().flat_map(|t| composed_names(t)).collect();
+    if !composed.is_empty() {
+        referenced.extend(
+            scope
+                .iter()
+                .filter(|n| !n.starts_with("__") && composed.iter().any(|c| c.spells(n)))
+                .cloned(),
+        );
+    }
 
     // A projection the comprehension reads of a name the body declares
     // again, as a body may declare a cursor its parent has, is the

@@ -10,7 +10,7 @@ use crate::PortType;
 
 use super::ast::{Expr, TileHole, TileOptions, TilePiece};
 use super::comprehension::scan;
-use super::lexer::{Span, lex_at};
+use super::lexer::{Span, lex_at, placeholder_len};
 use super::parser::{for_source_from_text, parse_expression};
 
 /// Parse a tile body into pieces under `opts`, for a tile of
@@ -675,26 +675,6 @@ fn rfind_top_level(s: &str, needle: char) -> Option<usize> {
         }
     }
     found
-}
-
-/// Length of a placeholder at `pos`, if the text there is one:
-/// `{identifier}`, or a composed name whose parts are themselves
-/// placeholders, `{limit_{k}}` (comprehension_forms.md §3.1.5), the
-/// placeholders a `for` statement's header takes.
-fn placeholder_len(chars: &[char], pos: usize) -> Option<usize> {
-    let mut i = pos + 1;
-    let first = *chars.get(i)?;
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '{') {
-        return None;
-    }
-    loop {
-        match chars.get(i)? {
-            c if c.is_ascii_alphanumeric() || *c == '_' => i += 1,
-            '{' => i += placeholder_len(chars, i)?,
-            '}' => return Some(i + 1 - pos),
-            _ => return None,
-        }
-    }
 }
 
 /// Render pieces back to template text under `opts`, for a tile of

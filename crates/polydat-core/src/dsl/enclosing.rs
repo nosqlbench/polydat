@@ -186,6 +186,12 @@ impl EnclosingScope {
         self.names.as_ref().is_some_and(|n| n.contains_key(name))
     }
 
+    /// The names this scope has, outputs and inputs, when it decides the
+    /// names a body built under it reads ([`Self::resolves_names`]).
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().flat_map(|n| n.keys().map(String::as_str))
+    }
+
     /// The type of this scope's `name`, when it has the name and it is
     /// not one of the scope's coordinates: what a module that reads the
     /// name undeclared takes it as.

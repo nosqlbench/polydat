@@ -623,86 +623,15 @@ pub(crate) fn operand_template(text: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// The byte ranges of the placeholders of `text` that are whole
-/// operands ([`bind_operands`]), in order.
+/// operands ([`bind_operands`]), in order: the one reading of
+/// placeholders the build's reading of a source's names shares
+/// ([`polydat_grammar::comprehension::scan::placeholders`]).
 fn operand_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    // A character that makes a placeholder beside it part of a larger
-    // token: a name or number, a path, another placeholder, a quote.
-    let joins =
-        |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '{' | '}' | '\'' | '"' | '\\');
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let escaped_brace =
-        |i: usize| bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}');
-    let mut spans = Vec::new();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < n {
-        let c = bytes[i];
-        if let Some(q) = quote {
-            if c == b'\\' && i + 1 < n {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if escaped_brace(i) {
-            i += 2;
-            continue;
-        }
-        if c == b'"' || c == b'\'' {
-            quote = Some(c);
-            i += 1;
-            continue;
-        }
-        if c != b'{' {
-            i += 1;
-            continue;
-        }
-        // The brace that closes this one.
-        let mut depth = 0usize;
-        let mut j = i;
-        let mut close = None;
-        while j < n {
-            if escaped_brace(j) {
-                j += 2;
-                continue;
-            }
-            match bytes[j] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(j);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        let Some(close) = close else {
-            break;
-        };
-        // A range's `..` (and `..=`) is an operator, not a path's dot,
-        // so `0..{n}` and `{a}..{b}` take whole operands.
-        let before = match text[..i].strip_suffix("..") {
-            Some(_) => None,
-            None => text[..i].chars().next_back(),
-        };
-        let after = match text[close + 1..].strip_prefix("..") {
-            Some(_) => None,
-            None => text[close + 1..].chars().next(),
-        };
-        if !before.is_some_and(joins) && !after.is_some_and(joins) && close > i + 1 {
-            spans.push(i..close + 1);
-        }
-        i = close + 1;
-    }
-    spans
+    polydat_grammar::comprehension::scan::placeholders(text)
+        .into_iter()
+        .filter(|p| p.whole)
+        .map(|p| p.span)
+        .collect()
 }
 
 /// `text` with each placeholder that is a whole operand

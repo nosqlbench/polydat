@@ -20,7 +20,10 @@
 //!   orders, composed names, a cursor's `partitions` projection,
 //!   a list computed per cycle by a list literal, a slice and a tail of
 //!   a list wire (`xs[1..3]`, `xs[4..]`, `vec_tail(xs, 3)`), a record
-//!   member's list, and continuous intervals and measures. A zip group
+//!   member's list, a placeholder or a bare name inside a source's
+//!   expression beside another name (`vec_tail(xs, {n})`,
+//!   `xs[{lo}..{hi}]`, `xs[lo..hi]`), and continuous intervals and
+//!   measures. A zip group
 //!   zips ranges, and where the plan's source is a list one, list
 //!   wires, a slice and a list literal beside them
 //!   (comprehension_forms.md §3.3). Invariants: lex and parse
@@ -380,10 +383,11 @@ const SOURCES: &[&str] = &[
     "a list computed per cycle by a list literal, bare, as {name} or written in place",
     "a slice or a tail of a list wire: xs[1..3], xs[4..], xs[..=1], xs[2..99], vec_tail(xs, 3)",
     "a record member's list, whole and sliced",
+    "a placeholder or a bare name inside an expression beside a list wire: vec_tail(xs, {n}), xs[{lo}..{hi}], xs[lo..hi], vec_tail(xs[{lo}..], {n} - 1)",
 ];
-/// The source kinds over lists ([`SOURCES`] 26 to 28): where the
+/// The source kinds over lists ([`SOURCES`] 26 to 29): where the
 /// plan's source is one, a zip group zips list wires too.
-const LIST_SOURCES: std::ops::RangeInclusive<usize> = 26..=28;
+const LIST_SOURCES: std::ops::RangeInclusive<usize> = 26..=29;
 
 /// Strings a quoted source and a predicate's literal write, as the
 /// program text writes them: multi-byte characters, the keywords a
@@ -1188,6 +1192,23 @@ impl Gen {
             28 => {
                 self.needs |= NEED_LISTS;
                 let forms = [("fzrec.xs", 3), ("fzrec.xs[1..]", 2)];
+                let (src, size) = forms[self.rng.range(forms.len())];
+                (src.to_string(), Kind::U64, size)
+            }
+            // A placeholder that is a whole operand of an expression
+            // beside a bare name, and a slice whose bounds are bare
+            // names (comprehension_forms.md §3.1.5): each name is read
+            // as it is alone, so the source yields what its bare form
+            // yields. `fzvals` holds six values, `fzn` 4, `fzlo` 2 and
+            // `fzhi` 7, past the end.
+            29 => {
+                self.needs |= NEED_LISTS | NEED_REF | NEED_RANGE;
+                let forms = [
+                    ("vec_tail(fzvals, {fzn})", 4),
+                    ("fzvals[{fzlo}..{fzhi}]", 4),
+                    ("fzvals[fzlo..fzhi]", 4),
+                    ("vec_tail(fzvals[{fzlo}..], {fzn} - 1)", 3),
+                ];
                 let (src, size) = forms[self.rng.range(forms.len())];
                 (src.to_string(), Kind::U64, size)
             }

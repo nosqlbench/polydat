@@ -186,6 +186,20 @@ fn read_name(
     read_found(kernel.lookup(name), name, unbound)
 }
 
+/// What `kernel` binds the name a placeholder reads to: a member path
+/// (`rec.xs`) reads the wire its levels flatten to (`rec__xs`), or the
+/// dotted name where the scope has no such wire, as the bare path does
+/// in an expression ([`eval_expr`]); any other name reads itself.
+fn lookup_path(kernel: &dyn Lookup, name: &str) -> Option<Value> {
+    if name.contains('.') {
+        kernel
+            .lookup(&name.replace('.', "__"))
+            .or_else(|| kernel.lookup(name))
+    } else {
+        kernel.lookup(name)
+    }
+}
+
 /// [`read_name`] of what a lookup of `name` found.
 fn read_found(
     found: Option<Value>,
@@ -255,7 +269,7 @@ fn read_whole_placeholder(text: &str, kernel: &dyn Lookup) -> Result<Option<Valu
     if !is_name_path(name) {
         return Ok(None);
     }
-    read_name(kernel, name, || {
+    read_found(lookup_path(kernel, name), name, || {
         format!(
             "interpolation: unresolved placeholder '{{{name}}}' in '{text}' — \
              not bound by any outer for_each var or workload param. \
@@ -503,7 +517,7 @@ pub(crate) fn evaluate_spec_bound(
 /// [`SpecError::Failed`].
 fn bind_reading(text: &str, kernel: &dyn Lookup) -> Result<BoundOperands, SpecError> {
     let reads = std::cell::RefCell::new(Vec::new());
-    let bound = bind_operands(text, |name| match kernel.lookup(name) {
+    let bound = bind_operands(text, |name| match lookup_path(kernel, name) {
         Some(Value::None) => {
             reads
                 .borrow_mut()
@@ -816,7 +830,11 @@ fn bare_names(text: &str) -> Vec<&str> {
         }
         let word = &text[start..word_end];
         let path = &text[start..i];
-        let joined = start > 0 && (ident(bytes[start - 1]) || bytes[start - 1] == b'.');
+        // A word after a path's dot is a level of the path; one after a
+        // range's `..` (`xs[lo..hi]`) is a name of its own.
+        let after_range = start > 1 && bytes[start - 2] == b'.' && bytes[start - 1] == b'.';
+        let joined =
+            start > 0 && (ident(bytes[start - 1]) || (bytes[start - 1] == b'.' && !after_range));
         let next = text[i..].trim_start().as_bytes();
         let callee_or_key = next.first() == Some(&b'(')
             || (next.first() == Some(&b':') && next.get(1) != Some(&b':'));
@@ -4544,30 +4562,35 @@ mod tests {
 
     /// Which texts a resolved source reads, and in which form: a name,
     /// a whole placeholder of one, a projection, a range, a generator
-    /// and an expression; and the texts that keep the cascade, whose
-    /// form a placeholder's text, a quote, a list or a call the cascade
-    /// reads for itself decides.
+    /// and an expression, each with its placeholders that are whole
+    /// operands of names read as the bare names; and the texts that keep
+    /// the cascade, whose form a placeholder that substitutes text,
+    /// composes a name or would read otherwise bare, a quote, a list or a
+    /// call the cascade reads for itself decides.
     #[test]
     fn a_source_text_resolves_to_the_form_the_cascade_takes() {
-        let form = |text: &str| match resolve_source(text) {
-            Some(ResolvedSource::Name(name)) => format!("name {name}"),
-            Some(ResolvedSource::Projection { wire, dotted }) => {
-                format!("projection {wire} {dotted}")
+        fn form(resolved: &ResolvedSource) -> String {
+            match resolved {
+                ResolvedSource::Name(name) => format!("name {name}"),
+                ResolvedSource::Projection { wire, dotted } => {
+                    format!("projection {wire} {dotted}")
+                }
+                ResolvedSource::Expression(ResolvedExpr::Expr { text, names }) => {
+                    format!("expression {text} {names:?}")
+                }
+                ResolvedSource::Expression(other) => format!("expression {other:?}"),
+                ResolvedSource::Range { inclusive, .. } => format!("range {inclusive}"),
+                ResolvedSource::Generator { generator, args } => {
+                    format!("generator {generator:?} {}", args.len())
+                }
             }
-            Some(ResolvedSource::Expression(ResolvedExpr::Expr { text, names })) => {
-                format!("expression {text} {names:?}")
-            }
-            Some(ResolvedSource::Expression(other)) => format!("expression {other:?}"),
-            Some(ResolvedSource::Range { inclusive, .. }) => format!("range {inclusive}"),
-            Some(ResolvedSource::Generator { generator, args }) => {
-                format!("generator {generator:?} {}", args.len())
-            }
-            None => "cascade".to_string(),
-        };
+        }
+        let form = |text: &str| resolve_source(text).map_or("cascade".to_string(), |r| form(&r));
         for (text, expected) in [
             ("vals", "name vals"),
             ("{vals}", "name vals"),
             ("rec.xs", "projection rec__xs rec.xs"),
+            ("{rec.xs}", "projection rec__xs rec.xs"),
             ("vals[1..4]", "expression vals[1..4] [\"vals\"]"),
             (
                 "vec_tail(vals, 3 + cycle % 2)",
@@ -4576,14 +4599,34 @@ mod tests {
             ("0..(n + 1)", "range false"),
             ("1..=n step 2", "range true"),
             ("fib(cycle % 5 + 3)", "generator Fib 1"),
+            (
+                "vec_tail(vals, {n})",
+                "expression vec_tail(vals, n) [\"vals\", \"n\"]",
+            ),
+            (
+                "vals[{lo}..{hi}]",
+                "expression vals[lo..hi] [\"vals\", \"lo\", \"hi\"]",
+            ),
+            (
+                "vec_tail(vals, {rec.n})",
+                "expression vec_tail(vals, rec.n) [\"vals\", \"rec.n\"]",
+            ),
+            ("0..{n}", "range false"),
+            ("{lo}..({hi} + 1)", "range false"),
+            ("fib({n})", "generator Fib 1"),
+            ("vec_tail(vals, {inf})", "cascade"),
+            ("vec_tail(vals, {true})", "cascade"),
+            ("{f}(x)", "cascade"),
             ("pre_{size}", "cascade"),
-            ("0..{n}", "cascade"),
-            ("fib({n})", "cascade"),
             ("{a_{b}}", "cascade"),
+            ("vec_tail({a_{b}}, 1)", "cascade"),
+            ("vec_tail(pre_{size}, 1)", "cascade"),
             ("[1, n]", "cascade"),
+            ("[{n}, 1]", "cascade"),
             ("a, b", "cascade"),
             ("'x'", "cascade"),
             ("concat(a, b)", "cascade"),
+            ("concat({a}, b)", "cascade"),
             ("all(rows)", "cascade"),
             ("0..inf", "cascade"),
             ("fib(1, 2)", "cascade"),
@@ -4627,6 +4670,16 @@ mod tests {
             "fib(z)",
             "geometric(1.0, 2.0, n)",
             "1..n..2",
+            "vec_tail(xs, {n})",
+            "xs[{z}..]",
+            "xs[{nosuch}..]",
+            "{m}..{n}",
+            "0..({n} + 1)",
+            "fib({n})",
+            "fib({m})",
+            "fib({nosuch})",
+            "geometric({x}, 2.0, {n})",
+            "{x} + 1.0",
         ] {
             let Some(resolved) = resolve_source(text) else {
                 panic!("`{text}` resolves");
@@ -4658,11 +4711,12 @@ mod tests {
 /// [`evaluate_spec_bound`]'s cascade of forms takes for it on every
 /// evaluation, so an evaluation runs straight from the form: it reads
 /// the names, writes the expression's operands and pulls, and reads no
-/// text ([`resolve_source`]). Only a text that holds no placeholder but
-/// one that is the whole source and a plain name, no escape and no
-/// quote is resolved; any other keeps the cascade, since a placeholder
-/// that substitutes text (`pre_{size}`) can change the form with its
-/// value.
+/// text ([`resolve_source`]). Only a text whose placeholders are each a
+/// whole operand of a plain name or a member path (`{vals}`,
+/// `vec_tail(vals, {n})`, `0..{n}`), with no escape and no quote, is
+/// resolved; any other keeps the cascade, since a placeholder that
+/// substitutes text (`pre_{size}`) or composes a name (`{t_{n}}`) can
+/// change the form with its value.
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedSource {
     /// A name, bare (`vals`) or a whole placeholder (`{vals}`): the value
@@ -4757,20 +4811,87 @@ const CASCADE_CALLS: &[&str] = &[
 /// `text`, a source as written, read into the form the cascade of
 /// [`evaluate_spec_bound`] takes for it on every evaluation, or `None`
 /// where the text keeps the cascade: one that holds a placeholder other
-/// than a whole one of a plain name, an escape or a quote, a list in
-/// brackets or without them, the cursor form, a set operator, a
+/// than a whole operand of a plain name or a member path (a whole
+/// placeholder is the name it reads, and one inside an expression is
+/// read as its bare name, [`resolve_unbraced`]), an escape or a quote, a
+/// list in brackets or without them, the cursor form, a set operator, a
 /// sequencer, a partition call, a non-finite float's name, and a range
 /// or a generator call the cascade would refuse.
 pub(crate) fn resolve_source(text: &str) -> Option<ResolvedSource> {
     let t = text.trim();
     if let Some(body) = crate::kernel::interp::whole_placeholder(t) {
         let name = body.trim();
-        return (crate::kernel::interp::is_name_path(name) && !body.contains(['{', '}', '\\']))
-            .then(|| ResolvedSource::Name(name.to_string()));
+        if !crate::kernel::interp::is_name_path(name) || body.contains(['{', '}', '\\']) {
+            return None;
+        }
+        // A member path reads the wire its levels flatten to, as the
+        // bare path does.
+        return Some(
+            match polydat_grammar::comprehension::source::whole_projection(name) {
+                Some(projection) => ResolvedSource::Projection {
+                    wire: projection.wire(),
+                    dotted: projection.dotted(),
+                },
+                None => ResolvedSource::Name(name.to_string()),
+            },
+        );
     }
-    if t.contains(['{', '}', '\\', '"', '\'']) {
+    if t.contains(['\\', '"', '\'']) {
         return None;
     }
+    if t.contains(['{', '}']) {
+        return resolve_unbraced(t);
+    }
+    resolve_plain(t)
+}
+
+/// [`resolve_source`] of a text whose placeholders are each a whole
+/// operand of a plain name or a member path inside an expression
+/// (`vec_tail(xs, {n})`, `0..{n}`, `fib({n})`): the form of the text with
+/// each placeholder written as the bare name it reads, which the cascade
+/// reads as the same value of the same name (§3.1.4, §3.1.5) and an
+/// evaluation of which costs what the bare text's does. `None` for a
+/// text with any other placeholder (one that substitutes text or
+/// composes a name), and for one whose bare name would read otherwise
+/// than the placeholder: a word a number's literal spells (`inf`,
+/// `nan`), a keyword literal, a callee or a named argument's name.
+fn resolve_unbraced(t: &str) -> Option<ResolvedSource> {
+    let mut text = String::with_capacity(t.len());
+    let mut names: Vec<&str> = Vec::new();
+    let mut at = 0;
+    for placeholder in polydat_grammar::comprehension::scan::placeholders(t) {
+        let written = &t[placeholder.span.clone()];
+        let body = written[1..written.len() - 1].trim();
+        let word = body.trim_start_matches(['-', '+']);
+        if !placeholder.whole
+            || !crate::kernel::interp::is_name_path(body)
+            || matches!(body, "true" | "false")
+            || ["inf", "infinity", "nan"]
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w))
+        {
+            return None;
+        }
+        text.push_str(&t[at..placeholder.span.start]);
+        text.push_str(body);
+        names.push(body);
+        at = placeholder.span.end;
+    }
+    text.push_str(&t[at..]);
+    if text.contains(['{', '}']) {
+        return None;
+    }
+    // Each name reads as a name where it stands, as the placeholder did.
+    let read = bare_names(&text);
+    if !(names.iter().all(|n| read.contains(n)) || is_single_bare_ident(&text)) {
+        return None;
+    }
+    resolve_plain(&text)
+}
+
+/// [`resolve_source`] of a text that holds no placeholder, escape or
+/// quote.
+fn resolve_plain(t: &str) -> Option<ResolvedSource> {
     if polydat_grammar::comprehension::source::all_cursor_argument(t).is_some() {
         return None;
     }

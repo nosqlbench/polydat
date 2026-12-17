@@ -286,9 +286,143 @@ pub fn escape(value: &str, quote: char) -> String {
     out
 }
 
+/// One placeholder of comprehension text that stands outside its string
+/// literals ([`placeholders`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    /// Its bytes, its braces included: `{n}`, `{a_{b}}`.
+    pub span: std::ops::Range<usize>,
+    /// Whether it is a whole operand: no character of a larger token
+    /// touches it, so it reads a value rather than substituting text
+    /// (comprehension_forms.md §3.1.5). `{n}` in `f({n}, 1)`, `{n} + 1`
+    /// and `0..{n}` is one; `{size}` in `x_{size}` and `{a}` in
+    /// `{a}.{b}` is not, nor is an empty `{}`.
+    pub whole: bool,
+}
+
+/// The placeholders of `text` that stand outside its string literals,
+/// outermost only, in order (comprehension_forms.md §3.1.5). An escaped
+/// brace (`\{`) opens none, and a brace that never closes ends the
+/// reading. A character that makes a placeholder beside it part of a
+/// larger token is a letter, a digit, `_`, `.`, a brace, a quote or a
+/// backslash; a range's `..` (and `..=`) is an operator, not a path's
+/// dot, so `0..{n}` and `{a}..{b}` stand alone.
+// Inlined across crates: an evaluation of a source binds its operands
+// through it (`polydat-core`'s `kernel::interp::bind_operands`), and a
+// call that is not costs a fold over a list wire instructions per cycle.
+#[inline]
+pub fn placeholders(text: &str) -> Vec<Placeholder> {
+    let joins =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '{' | '}' | '\'' | '"' | '\\');
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let escaped_brace =
+        |i: usize| bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}');
+    let mut out = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < n {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped_brace(i) {
+            i += 2;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c != b'{' {
+            i += 1;
+            continue;
+        }
+        // The brace that closes this one.
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut close = None;
+        while j < n {
+            if escaped_brace(j) {
+                j += 2;
+                continue;
+            }
+            match bytes[j] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(close) = close else {
+            break;
+        };
+        let before = match text[..i].strip_suffix("..") {
+            Some(_) => None,
+            None => text[..i].chars().next_back(),
+        };
+        let after = match text[close + 1..].strip_prefix("..") {
+            Some(_) => None,
+            None => text[close + 1..].chars().next(),
+        };
+        out.push(Placeholder {
+            span: i..close + 1,
+            whole: !before.is_some_and(joins) && !after.is_some_and(joins) && close > i + 1,
+        });
+        i = close + 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placeholder is a whole operand where it stands alone, beside an
+    /// operator, a bracket, a comma or a range's `..`, and is none beside
+    /// a name, a path's dot or another placeholder; one inside a string
+    /// is no placeholder of the text.
+    #[test]
+    fn a_placeholder_is_whole_where_no_token_touches_it() {
+        let read = |text: &str| {
+            placeholders(text)
+                .into_iter()
+                .map(|p| (text[p.span].to_string(), p.whole))
+                .collect::<Vec<_>>()
+        };
+        let own = |pairs: &[(&str, bool)]| {
+            pairs
+                .iter()
+                .map(|(t, w)| (t.to_string(), *w))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read("vec_tail(xs, {n} + 1)"), own(&[("{n}", true)]));
+        assert_eq!(
+            read("xs[{lo}..{hi}]"),
+            own(&[("{lo}", true), ("{hi}", true)])
+        );
+        assert_eq!(read("{t_{n}}"), own(&[("{t_{n}}", true)]));
+        assert_eq!(read("pre_{size}"), own(&[("{size}", false)]));
+        assert_eq!(read("{a}.{b}"), own(&[("{a}", false), ("{b}", false)]));
+        assert_eq!(read("'t_{x}', {y}"), own(&[("{y}", true)]));
+        assert_eq!(read(r"\{n\}"), own(&[]));
+        assert_eq!(read("{}"), own(&[("{}", false)]));
+    }
 
     #[test]
     fn a_string_hides_keywords_brackets_and_commas() {

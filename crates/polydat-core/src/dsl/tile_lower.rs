@@ -36,6 +36,7 @@ use super::lexer::Span;
 use super::records::ScalarRole;
 use super::refs::{ProjectionRef, collect_expr_refs, collect_projection_refs};
 use super::tile::render_template;
+use super::traversal::{ComposedName, composed_names, placeholder_names};
 
 impl Compiler {
     /// Lower a tile into hole bindings and a `tile_render` binding
@@ -744,27 +745,30 @@ impl TileLowering {
                             continue;
                         }
                         // A source with `{name}` placeholders in it
-                        // (`0..{n}`), and a range with computed bounds,
-                        // bare (`0..n`) or not, is comprehension text, as
-                        // in a `for`: the evaluator reads each name from
-                        // the scope, so each reaches the render node as
-                        // an input it reads by name.
+                        // (`0..{n}`, `vec_tail(xs, {n})`), a range with
+                        // computed bounds, bare (`0..n`) or not, and a
+                        // named generator's call (`fib(n)`), which is no
+                        // node of the library, are comprehension text, as
+                        // in a `for`: the evaluator reads each name the
+                        // source reads from the scope, a bare name beside
+                        // a placeholder among them, so each reaches the
+                        // render node as an input it reads by name.
                         let range =
                             polydat_grammar::comprehension::source::range_operand_spans(&expr_text)
                                 .is_some();
-                        if expr_text.contains('{') || range {
+                        let generator =
+                            crate::iteration::comprehension::eval::NamedGenerator::of_call(
+                                &expr_text,
+                            )
+                            .is_some();
+                        if expr_text.contains('{') || range || generator {
                             let elements = comprehension.coordinate_names();
-                            let leaves: Vec<String> = if range {
+                            let leaves =
                                 crate::iteration::comprehension::source::Source::Generator {
                                     expr: expr_text.clone(),
                                     cardinality_hint: None,
                                 }
-                                .names_read()
-                                .into_iter()
-                                .collect()
-                            } else {
-                                placeholder_names(&expr_text)
-                            };
+                                .names_read();
                             for leaf in leaves {
                                 if !elements.contains(&leaf)
                                     && scope_wire_type(asm, &leaf).is_some()
@@ -1975,160 +1979,20 @@ fn has_unhinted_source(c: &crate::iteration::comprehension::Comprehension) -> bo
     }
 }
 
-/// `{name}` placeholders in comprehension text.
-fn placeholder_names(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            let start = i + 1;
-            let mut j = start;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
-            if j > start && chars.get(j) == Some(&'}') {
-                out.push(chars[start..j].iter().collect());
-                i = j;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-/// A composed name in comprehension text (`{a_{b}}`,
-/// comprehension_forms.md §3.1.5): a placeholder holding placeholders.
-struct ComposedName {
-    /// The text between its outer braces, `a_{b}`.
-    text: String,
-    /// The literal text around the placeholders directly inside it:
-    /// `["a_", ""]` for `{a_{b}}`, `["t_", "_", "_vals"]` for
-    /// `{t_{a}_{b}_vals}`.
-    parts: Vec<String>,
-}
-
-impl ComposedName {
-    /// Whether this composition can spell `name`: its parts in order,
-    /// with something between each two.
-    fn spells(&self, name: &str) -> bool {
-        let (Some(first), Some(last)) = (self.parts.first(), self.parts.last()) else {
-            return false;
-        };
-        if !name.starts_with(first.as_str()) || name.len() < first.len() + last.len() {
-            return false;
-        }
-        let mut rest = &name[first.len()..];
-        for part in &self.parts[1..self.parts.len() - 1] {
-            match rest.find(part.as_str()) {
-                Some(at) => rest = &rest[at + part.len()..],
-                None => return false,
-            }
-        }
-        rest.len() >= last.len() && rest.ends_with(last.as_str())
-    }
-}
-
-/// The composed names in `text`, outermost first.
-fn composed_names(text: &str) -> Vec<ComposedName> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '{' {
-            i += 1;
-            continue;
-        }
-        let (mut depth, mut j) = (0usize, i);
-        let mut parts = vec![String::new()];
-        while j < chars.len() {
-            match chars[j] {
-                '{' => {
-                    depth += 1;
-                    if depth == 2 {
-                        parts.push(String::new());
-                    }
-                }
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                c if depth == 1 => parts.last_mut().expect("a part").push(c),
-                _ => {}
-            }
-            j += 1;
-        }
-        if parts.len() > 1 && j < chars.len() {
-            out.push(ComposedName {
-                text: chars[i + 1..j].iter().collect(),
-                parts,
-            });
-        }
-        i = j + 1;
-    }
-    out
-}
-
 /// The wires of the scope `asm` assembles that the composed names of
-/// `c`'s sources read (polytile.md §5.4): each leaf that names a wire
-/// and is not an element of `c`, and every wire a composition can
-/// spell, as a `for` captures them when its traversal opens
-/// (comprehension_forms.md §3.1.5). Empty when no source is composed.
+/// `c`'s sources read ([`super::traversal::composed_reads`]): the
+/// compiler's names and the scope's inputs, typed as the scope has them.
 fn composed_reads(
     compiler: &Compiler,
     asm: &PolydatAssembler,
     c: &crate::iteration::comprehension::Comprehension,
 ) -> Vec<String> {
-    use crate::iteration::comprehension::Comprehension as K;
-    use crate::iteration::comprehension::source::Source;
-    fn sources(c: &K, out: &mut Vec<String>) {
-        match c {
-            K::Clause {
-                source: Source::WorkloadParamList { name, .. },
-                ..
-            } => out.push(format!("{{{name}}}")),
-            K::Clause {
-                source: Source::Generator { expr, .. },
-                ..
-            } => out.push(expr.clone()),
-            K::Clause { .. } => {}
-            K::Cartesian { children } | K::Zip { children, .. } | K::Union { children } => {
-                children.iter().for_each(|ch| sources(ch, out))
-            }
-            K::Filter { child, .. } | K::Order { child, .. } => sources(child, out),
-        }
-    }
-    let mut texts = Vec::new();
-    sources(c, &mut texts);
-    let composed: Vec<ComposedName> = texts.iter().flat_map(|t| composed_names(t)).collect();
-    if composed.is_empty() {
-        return Vec::new();
-    }
-    let elements = c.coordinate_names();
-    let mut out: Vec<String> = Vec::new();
-    for name in &composed {
-        for leaf in placeholder_names(&format!("{{{}}}", name.text)) {
-            if !elements.contains(&leaf) && scope_wire_type(asm, &leaf).is_some() {
-                out.push(leaf);
-            }
-        }
-    }
     let scope = compiler
         .all_names
         .iter()
         .map(String::as_str)
-        .chain(asm.input_names())
-        .filter(|n| !n.starts_with("__"));
-    for wire in scope {
-        if composed.iter().any(|n| n.spells(wire)) && scope_wire_type(asm, wire).is_some() {
-            out.push(wire.to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+        .chain(asm.input_names());
+    super::traversal::composed_reads(c, scope, &|n| scope_wire_type(asm, n).is_some())
 }
 
 /// Escape text for a Polydat string literal.
