@@ -362,6 +362,35 @@ cargo xtask perf-guard --update
 A count that falls more than the tolerance is reported as a note; record
 it too, so the guard holds the gain.
 
+### What a fold's source costs
+
+A `fold` evaluates its comprehension every time it runs, and each
+evaluation of a source reads the source's values. The fold's program
+reads each source's text once, when it is built, into the form the
+source takes (a name, a projection, an expression with the names it
+reads, a range with its bounds' expressions, a named generator with its
+arguments; comprehension_forms.md §3.1.5), and keeps the kernel of each
+expression across its evaluations, built once over its operands as
+wires of their types. An evaluation then reads the names, writes the
+expression's operands and pulls, and holds a list it reads whole rather
+than a value per element. A source whose text holds a placeholder that
+substitutes text (`pre_{size}`), or one of the other forms (a list in
+brackets, a set operator, a sequencer, a partition call), is read through
+the forms on each evaluation, as a `for` statement's and a tile's sources
+are. Measured on the release build, without `--emit`, in instructions per
+cycle on the interpreter, the closure tier, native and pure native:
+
+| Fold over | Read from its text each time, each operand a literal | Read once, each operand a wire |
+|---|---|---|
+| `vals` | 14,700, 10,000, 9,300, 9,200 | 11,900, 7,200, 6,500, 6,500 |
+| `vals[1..4]` | 26,100, 23,700, 23,700, 23,700 | 11,100, 8,900, 8,500, 8,500 |
+| `vals[(cycle % 2)..4]` | 716,000, 713,000, 712,000, 712,000 | 12,900, 10,100, 9,600, 9,600 |
+| `vec_tail(vals, 3 + cycle % 2)` | 778,000, 776,000, 775,000, 774,000 | 13,200, 10,400, 9,900, 9,900 |
+| `fib(cycle % 5 + 3)` | 385,000, 381,000, 380,000, 381,000 | 17,600, 12,500, 11,900, 11,900 |
+
+The `moving_folds` group of the drift guard holds the two rows that read
+the cycle.
+
 ### The cone spectrum, 2026-09-24
 
 The suite was run on all four engines at commit f6ae61f, paired round by round

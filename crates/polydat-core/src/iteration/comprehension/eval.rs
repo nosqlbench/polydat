@@ -51,7 +51,7 @@ use std::collections::HashMap;
 
 use crate::ast::{PortType, Value};
 use crate::derive_support::DeclaredValue;
-use crate::dsl::compile::{BoundKernels, eval_bound_expr_for};
+use crate::dsl::compile::{BoundKernels, eval_bound_expr_for, eval_operands_for};
 use crate::iteration::comprehension::eval_source::NoneRead;
 use crate::kernel::interp::interpolate_with_lookup;
 use crate::kernel::interp::{BoundOperands, Layered, Lookup, bind_operands};
@@ -1510,28 +1510,38 @@ pub(crate) fn evaluate_spec_int_range(
     else {
         return Ok(None);
     };
+    Ok(int_range_bounds(&start, &end, step.as_ref(), inclusive))
+}
+
+/// The integer range of `start`, `end` and `step` (1 when `None`), by
+/// its bounds, as [`expand_range`] would list it: `None` when a bound or
+/// the step is no integer, when the step is zero, when a `u64` past
+/// `i64::MAX` stands beside a signed bound, and when the first value,
+/// the step or the count does not fit its word, which the listing then
+/// reports.
+fn int_range_bounds(
+    start: &Value,
+    end: &Value,
+    step: Option<&Value>,
+    inclusive: bool,
+) -> Option<IntRangeBounds> {
     let int = |v: &Value| match v {
         Value::U64(n) => Some(i128::from(*n)),
         Value::I64(n) => Some(i128::from(*n)),
         _ => None,
     };
-    let (Some(s), Some(e)) = (int(&start), int(&end)) else {
-        return Ok(None);
-    };
-    let st = match &step {
-        Some(v) => match int(v) {
-            Some(st) => st,
-            None => return Ok(None),
-        },
+    let (s, e) = (int(start)?, int(end)?);
+    let st = match step {
+        Some(v) => int(v)?,
         None => 1,
     };
-    let signed = [Some(&start), Some(&end), step.as_ref()]
+    let signed = [Some(start), Some(end), step]
         .into_iter()
         .flatten()
         .any(|v| matches!(v, Value::I64(_)));
     // What `expand_range` refuses, it refuses on the listing path.
     if st == 0 || (signed && [s, e].iter().any(|b| *b > i128::from(i64::MAX))) {
-        return Ok(None);
+        return None;
     }
     let span = (e - s) + if inclusive { st.signum() } else { 0 };
     let count = if span == 0 || (span > 0) != (st > 0) {
@@ -1539,17 +1549,12 @@ pub(crate) fn evaluate_spec_int_range(
     } else {
         span.unsigned_abs().div_ceil(st.unsigned_abs())
     };
-    let (Ok(start), Ok(step), Ok(count)) =
-        (i64::try_from(s), i64::try_from(st), u64::try_from(count))
-    else {
-        return Ok(None);
-    };
-    Ok(Some(IntRangeBounds {
-        start,
-        step,
-        count,
+    Some(IntRangeBounds {
+        start: i64::try_from(s).ok()?,
+        step: i64::try_from(st).ok()?,
+        count: u64::try_from(count).ok()?,
         signed,
-    }))
+    })
 }
 
 /// What a compile's evaluation of a source's spec text gives
@@ -4535,5 +4540,451 @@ mod tests {
     fn split_args_top_level_skips_inner_commas() {
         let args = split_args_top_level("a, f(b, c), \"x, y\", 3");
         assert_eq!(args, vec!["a", "f(b, c)", "\"x, y\"", "3"]);
+    }
+
+    /// Which texts a resolved source reads, and in which form: a name,
+    /// a whole placeholder of one, a projection, a range, a generator
+    /// and an expression; and the texts that keep the cascade, whose
+    /// form a placeholder's text, a quote, a list or a call the cascade
+    /// reads for itself decides.
+    #[test]
+    fn a_source_text_resolves_to_the_form_the_cascade_takes() {
+        let form = |text: &str| match resolve_source(text) {
+            Some(ResolvedSource::Name(name)) => format!("name {name}"),
+            Some(ResolvedSource::Projection { wire, dotted }) => {
+                format!("projection {wire} {dotted}")
+            }
+            Some(ResolvedSource::Expression(ResolvedExpr::Expr { text, names })) => {
+                format!("expression {text} {names:?}")
+            }
+            Some(ResolvedSource::Expression(other)) => format!("expression {other:?}"),
+            Some(ResolvedSource::Range { inclusive, .. }) => format!("range {inclusive}"),
+            Some(ResolvedSource::Generator { generator, args }) => {
+                format!("generator {generator:?} {}", args.len())
+            }
+            None => "cascade".to_string(),
+        };
+        for (text, expected) in [
+            ("vals", "name vals"),
+            ("{vals}", "name vals"),
+            ("rec.xs", "projection rec__xs rec.xs"),
+            ("vals[1..4]", "expression vals[1..4] [\"vals\"]"),
+            (
+                "vec_tail(vals, 3 + cycle % 2)",
+                "expression vec_tail(vals, 3 + cycle % 2) [\"vals\", \"cycle\"]",
+            ),
+            ("0..(n + 1)", "range false"),
+            ("1..=n step 2", "range true"),
+            ("fib(cycle % 5 + 3)", "generator Fib 1"),
+            ("pre_{size}", "cascade"),
+            ("0..{n}", "cascade"),
+            ("fib({n})", "cascade"),
+            ("{a_{b}}", "cascade"),
+            ("[1, n]", "cascade"),
+            ("a, b", "cascade"),
+            ("'x'", "cascade"),
+            ("concat(a, b)", "cascade"),
+            ("all(rows)", "cascade"),
+            ("0..inf", "cascade"),
+            ("fib(1, 2)", "cascade"),
+        ] {
+            assert_eq!(form(text), expected, "{text}");
+        }
+    }
+
+    /// A resolved source yields what the cascade yields for its text in
+    /// the same scope, on every form a resolved source takes whose
+    /// expressions need no node of the library; where the cascade
+    /// answers no values, the resolved source answers none either.
+    #[test]
+    fn a_resolved_source_yields_what_the_cascade_yields() {
+        let kernel = crate::dsl::compile::compile_interpreter(
+            "extern n: u64 = 4\nextern m: i64 = -3\nextern xs: vec_f64 = [1.5, 2.5]\n\
+             extern ws: vec_str = [\"a\", \"b\"]\nextern x: f64 = 2.5\nextern z: u64\n",
+            &crate::dsl::compile::CompileOptions::default(),
+        )
+        .unwrap();
+        for text in [
+            "n",
+            "{n}",
+            "xs",
+            "{xs}",
+            "ws",
+            "x",
+            "z",
+            "nosuch",
+            "0..n",
+            "m..n",
+            "1..=n step 2",
+            "n..0",
+            "0..z",
+            "0..n step 0",
+            "0.5..x",
+            "fib(n)",
+            "pow2(n)",
+            "binomial(n)",
+            "fib(m)",
+            "fib(z)",
+            "geometric(1.0, 2.0, n)",
+            "1..n..2",
+        ] {
+            let Some(resolved) = resolve_source(text) else {
+                panic!("`{text}` resolves");
+            };
+            for indexed in [false, true] {
+                let kernels = BoundKernels::per_cycle();
+                let got = resolved
+                    .evaluate(&kernel, &kernels, indexed)
+                    .map(ResolvedValues::into_values);
+                let cascade = evaluate_spec_bound(text, &kernel, &kernels);
+                match (&got, &cascade) {
+                    (Some(got), Ok(cascade)) => {
+                        assert_eq!(format!("{got:?}"), format!("{cascade:?}"), "{text}")
+                    }
+                    (None, Err(_)) => {}
+                    _ => panic!("`{text}`: resolved {got:?}, cascade {cascade:?}"),
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+// Resolved forms: a source's text read once, at build
+// ============================================================
+
+/// A source's text read once, when the program that evaluates it again
+/// and again is built (a `fold`'s program), into the form
+/// [`evaluate_spec_bound`]'s cascade of forms takes for it on every
+/// evaluation, so an evaluation runs straight from the form: it reads
+/// the names, writes the expression's operands and pulls, and reads no
+/// text ([`resolve_source`]). Only a text that holds no placeholder but
+/// one that is the whole source and a plain name, no escape and no
+/// quote is resolved; any other keeps the cascade, since a placeholder
+/// that substitutes text (`pre_{size}`) can change the form with its
+/// value.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedSource {
+    /// A name, bare (`vals`) or a whole placeholder (`{vals}`): the value
+    /// it reads, peeled or wrapped (§3.1.4, §3.1.5).
+    Name(String),
+    /// A projection that is the whole source (`rec.xs`,
+    /// `rows.partitions`): the wire its levels flatten to, or the dotted
+    /// name where the scope has no such wire.
+    Projection {
+        /// The wire, `rec__xs`.
+        wire: String,
+        /// The dotted name, `rec.xs`.
+        dotted: String,
+    },
+    /// An expression (`vals[1..4]`, `vec_tail(vals, 3 + cycle % 2)`):
+    /// its value, peeled or wrapped.
+    Expression(ResolvedExpr),
+    /// A range, its bounds and step expressions.
+    Range {
+        /// The start.
+        start: ResolvedExpr,
+        /// The end.
+        end: ResolvedExpr,
+        /// The step, where the range writes one.
+        step: Option<ResolvedExpr>,
+        /// Whether the range is closed (`..=`).
+        inclusive: bool,
+        /// The range as written, for a refusal.
+        src: String,
+    },
+    /// A named generator (§3.1.3), its arguments' expressions.
+    Generator {
+        /// The generator.
+        generator: NamedGenerator,
+        /// Its arguments.
+        args: Vec<ResolvedExpr>,
+    },
+}
+
+/// An expression of a resolved source, as [`eval_expr`] reads it with
+/// no bound operand.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedExpr {
+    /// A literal (`true`, `3`, `1K`, `-2.5`): its value.
+    Value(Value),
+    /// A bare name: the value it reads.
+    Name(String),
+    /// Any other expression, with the bare names it reads
+    /// ([`bare_names`]), each an operand of its program.
+    Expr {
+        /// The expression.
+        text: String,
+        /// The names it reads, in order.
+        names: Vec<String>,
+    },
+}
+
+/// What a resolved source yields: its values, or, read the way the
+/// cascade would hold them in an indexed evaluation, one list value read
+/// at each position or an integer range by its bounds.
+pub(crate) enum ResolvedValues {
+    /// The values.
+    Values(Vec<Value>),
+    /// One list of a carrier or of strings (`VecU64`, `VecI64`,
+    /// `VecF64`, `VecBool`, `VecStr`), whose elements are the values.
+    List(Value),
+    /// An integer range by its bounds.
+    Range(IntRangeBounds),
+}
+
+/// The setop, sequencer and partition calls of the cascade
+/// ([`try_eval_setop`], [`try_eval_sequencer`],
+/// [`try_eval_partition_call`]), which a resolved source leaves to it.
+const CASCADE_CALLS: &[&str] = &[
+    "concat",
+    "unique",
+    "intersect",
+    "subtract",
+    "interleave",
+    "cycle",
+    "reverse",
+    "take",
+    "skip",
+    "bucket",
+    "concat_seq",
+    "interval_seq",
+    "subdivide",
+    "partitions",
+    "profile_partitions",
+];
+
+/// `text`, a source as written, read into the form the cascade of
+/// [`evaluate_spec_bound`] takes for it on every evaluation, or `None`
+/// where the text keeps the cascade: one that holds a placeholder other
+/// than a whole one of a plain name, an escape or a quote, a list in
+/// brackets or without them, the cursor form, a set operator, a
+/// sequencer, a partition call, a non-finite float's name, and a range
+/// or a generator call the cascade would refuse.
+pub(crate) fn resolve_source(text: &str) -> Option<ResolvedSource> {
+    let t = text.trim();
+    if let Some(body) = crate::kernel::interp::whole_placeholder(t) {
+        let name = body.trim();
+        return (crate::kernel::interp::is_name_path(name) && !body.contains(['{', '}', '\\']))
+            .then(|| ResolvedSource::Name(name.to_string()));
+    }
+    if t.contains(['{', '}', '\\', '"', '\'']) {
+        return None;
+    }
+    if polydat_grammar::comprehension::source::all_cursor_argument(t).is_some() {
+        return None;
+    }
+    if let Some(projection) = polydat_grammar::comprehension::source::whole_projection(t) {
+        return Some(ResolvedSource::Projection {
+            wire: projection.wire(),
+            dotted: projection.dotted(),
+        });
+    }
+    if is_single_bare_ident(t) {
+        return Some(ResolvedSource::Name(t.to_string()));
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+        return None;
+    }
+    if let Some((written, inclusive)) = range_segments(t).ok()? {
+        return Some(ResolvedSource::Range {
+            start: resolve_expr(&written.start)?,
+            end: resolve_expr(&written.end)?,
+            step: match &written.step {
+                Some(step) => Some(resolve_expr(step)?),
+                None => None,
+            },
+            inclusive,
+            src: t.to_string(),
+        });
+    }
+    if let Some((name, args)) = parse_func_call(t) {
+        if let Some(generator) = NamedGenerator::from_name(name) {
+            let args = split_args_top_level(args);
+            if generator.arity_error(args.len()).is_some() {
+                return None;
+            }
+            return Some(ResolvedSource::Generator {
+                generator,
+                args: args
+                    .iter()
+                    .map(|a| resolve_expr(a))
+                    .collect::<Option<_>>()?,
+            });
+        }
+        if CASCADE_CALLS.contains(&name) {
+            return None;
+        }
+    }
+    // A text that reads as a literal list is one when it does not
+    // evaluate, which the cascade decides.
+    if looks_like_literal_list(t) {
+        return None;
+    }
+    resolve_expr(t).map(ResolvedSource::Expression)
+}
+
+/// `text` read as [`eval_expr`] reads an expression with no bound
+/// operand, or `None` where its reading depends on the scope (the name
+/// of a non-finite float) or fails.
+fn resolve_expr(text: &str) -> Option<ResolvedExpr> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    match t {
+        "true" => return Some(ResolvedExpr::Value(Value::Bool(true))),
+        "false" => return Some(ResolvedExpr::Value(Value::Bool(false))),
+        _ => {}
+    }
+    if let Some(number) = polydat_grammar::comprehension::spec::read_number(t) {
+        let literal = number.ok()?;
+        let values = crate::iteration::comprehension::eval_source::literal_values(
+            std::slice::from_ref(&literal),
+        );
+        return Some(ResolvedExpr::Value(
+            values.into_iter().next().unwrap_or(Value::None),
+        ));
+    }
+    let word = t.trim_start_matches(['-', '+']);
+    if ["inf", "infinity", "nan"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+    {
+        return None;
+    }
+    if is_single_bare_ident(t) {
+        return Some(ResolvedExpr::Name(t.to_string()));
+    }
+    Some(ResolvedExpr::Expr {
+        text: t.to_string(),
+        names: bare_names(t).into_iter().map(str::to_string).collect(),
+    })
+}
+
+impl ResolvedExpr {
+    /// The expression's value in `scope`, as [`eval_expr`] computes it,
+    /// or `None` where that evaluation does not answer a value (a name
+    /// that reads None or nothing, a refusal), which the cascade then
+    /// reports.
+    fn value(&self, scope: &dyn Lookup, kernels: &BoundKernels) -> Option<Value> {
+        match self {
+            ResolvedExpr::Value(value) => Some(value.clone()),
+            ResolvedExpr::Name(name) => match scope.lookup(name) {
+                Some(Value::None) | None => None,
+                Some(value) => Some(value),
+            },
+            ResolvedExpr::Expr { text, names } => {
+                let mut operands: Vec<(String, Value)> = Vec::with_capacity(names.len());
+                for name in names {
+                    let (key, found) = if name.contains('.') {
+                        let wire = name.replace('.', "__");
+                        let found = scope.lookup(&wire).or_else(|| scope.lookup(name));
+                        (wire, found)
+                    } else {
+                        (name.clone(), scope.lookup(name))
+                    };
+                    match found {
+                        Some(Value::None) => return None,
+                        Some(value) if !operands.iter().any(|(n, _)| *n == key) => {
+                            operands.push((key, value));
+                        }
+                        _ => {}
+                    }
+                }
+                eval_operands_for(text, &operands, scope.ledger(), kernels).ok()
+            }
+        }
+    }
+}
+
+impl ResolvedSource {
+    /// What the source yields in `scope`, its expressions evaluated in
+    /// `kernels`, as the cascade computes it ([`evaluate_spec_bound`]),
+    /// read as an indexed evaluation holds it when `indexed`: a list
+    /// value whole, and an integer range by its bounds
+    /// ([`evaluate_spec_int_range`]). `None` where the cascade answers
+    /// anything else than values (a refusal, a read of None), which the
+    /// caller then evaluates by the cascade to report it.
+    pub(crate) fn evaluate(
+        &self,
+        scope: &dyn Lookup,
+        kernels: &BoundKernels,
+        indexed: bool,
+    ) -> Option<ResolvedValues> {
+        let whole = |value: Value| match value {
+            Value::VecU64(_)
+            | Value::VecI64(_)
+            | Value::VecF64(_)
+            | Value::VecBool(_)
+            | Value::VecStr(_)
+                if indexed =>
+            {
+                ResolvedValues::List(value)
+            }
+            other => ResolvedValues::Values(peel_or_wrap(other)),
+        };
+        match self {
+            ResolvedSource::Name(name) => match scope.lookup(name) {
+                Some(Value::None) | None => None,
+                Some(value) => Some(whole(value)),
+            },
+            ResolvedSource::Projection { wire, dotted } => {
+                match scope.lookup(wire).or_else(|| scope.lookup(dotted)) {
+                    Some(Value::None) | None => None,
+                    Some(value) => Some(whole(value)),
+                }
+            }
+            ResolvedSource::Expression(expr) => expr.value(scope, kernels).map(whole),
+            ResolvedSource::Generator { generator, args } => {
+                let values = args
+                    .iter()
+                    .map(|a| a.value(scope, kernels))
+                    .collect::<Option<Vec<_>>>()?;
+                generator.expand(&values).ok().map(ResolvedValues::Values)
+            }
+            ResolvedSource::Range {
+                start,
+                end,
+                step,
+                inclusive,
+                src,
+            } => {
+                let start = start.value(scope, kernels)?;
+                let end = end.value(scope, kernels)?;
+                let step = match step {
+                    Some(step) => Some(step.value(scope, kernels)?),
+                    None => None,
+                };
+                if indexed
+                    && let Some(range) = int_range_bounds(&start, &end, step.as_ref(), *inclusive)
+                {
+                    return Some(ResolvedValues::Range(range));
+                }
+                expand_range(start, end, step, *inclusive, src)
+                    .ok()
+                    .map(ResolvedValues::Values)
+            }
+        }
+    }
+}
+
+impl ResolvedValues {
+    /// The values, listed.
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        match self {
+            ResolvedValues::Values(values) => values,
+            ResolvedValues::List(list) => peel_or_wrap(list),
+            ResolvedValues::Range(range) => (0..range.count)
+                .map(|i| {
+                    let v = range.start as i128 + i as i128 * range.step as i128;
+                    if range.signed {
+                        Value::I64(v as i64)
+                    } else {
+                        Value::U64(v as u64)
+                    }
+                })
+                .collect(),
+        }
     }
 }

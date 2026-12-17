@@ -338,7 +338,7 @@ sliced := fold(for x in vals[1..4], f64_add(_, _), c)
 /// cycle says, each folded with a starting value that moves every cycle.
 /// Each evaluation writes the cycle into the program of the source's
 /// expression and pulls; one that built the program again for each
-/// value it saw would cost some fifteen times as much.
+/// value it saw would cost some forty times as much.
 const MOVING_FOLDS: &str = "input cycle: u64
 extern vals: vec_f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
 c := to_f64(cycle % 1000)

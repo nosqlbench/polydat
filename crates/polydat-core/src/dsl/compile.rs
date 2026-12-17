@@ -1564,9 +1564,34 @@ pub fn eval_bound_expr_for(
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
     kernels: &BoundKernels,
 ) -> Result<crate::ast::Value, EmbeddingError> {
+    eval_operands_for(&bound.text, &bound.operands, ledger, kernels)
+}
+
+/// An expression's text and its bound operands, borrowed: what
+/// [`eval_bound_expr_for`] reads of a
+/// [`BoundOperands`](crate::kernel::interp::BoundOperands).
+struct BoundRef<'a> {
+    /// The expression.
+    text: &'a str,
+    /// Each operand's name in `text`, with its value.
+    operands: &'a [(String, crate::ast::Value)],
+}
+
+/// [`eval_bound_expr_for`] of the expression `text` with `operands`,
+/// borrowed, so a caller that keeps the text of its expression, a
+/// resolved comprehension source
+/// ([`ResolvedSource`](crate::iteration::comprehension::eval::ResolvedSource)),
+/// copies nothing to evaluate it.
+pub(crate) fn eval_operands_for(
+    text: &str,
+    operands: &[(String, crate::ast::Value)],
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+    kernels: &BoundKernels,
+) -> Result<crate::ast::Value, EmbeddingError> {
     use crate::ast::Value;
+    let bound = &BoundRef { text, operands };
     if bound.operands.is_empty() {
-        return eval_const_expr_for(&bound.text, ledger);
+        return eval_const_expr_for(bound.text, ledger);
     }
     // The evaluator's own program for the operands' values. A kernel is
     // taken out while it evaluates, so a panic drops it rather than
@@ -1576,14 +1601,14 @@ pub fn eval_bound_expr_for(
     // entry, which stays, so putting it back neither inserts nor
     // rehashes.
     let found = kernels.table.lock().ok().map(|mut table| {
-        let Some(text) = table.get_mut(bound.text.as_str()) else {
+        let Some(text) = table.get_mut(bound.text) else {
             return Found::Miss(None);
         };
         let held = text.programs.iter_mut().enumerate().find(|(_, (tags, _))| {
             tags.len() == bound.operands.len()
                 && tags
                     .iter()
-                    .zip(&bound.operands)
+                    .zip(bound.operands)
                     .all(|(tag, (_, value))| tag.holds(value))
         });
         match held {
@@ -1653,7 +1678,7 @@ pub fn eval_bound_expr_for(
                 kernel
                     .set_input_at(index, bound.operands[i].1.clone())
                     .map_err(|e| EmbeddingError::Refused {
-                        source: bound.text.clone(),
+                        source: bound.text.to_string(),
                         message: e.to_string(),
                     })?;
             }
@@ -1672,7 +1697,7 @@ pub fn eval_bound_expr_for(
                     // unless the table was cleared since.
                     (Some(at), None) => {
                         if let Some((_, entry @ BoundLocal::Taken)) = table
-                            .get_mut(bound.text.as_str())
+                            .get_mut(bound.text)
                             .and_then(|text| text.programs.get_mut(at))
                         {
                             *entry = local;
@@ -1689,13 +1714,13 @@ pub fn eval_bound_expr_for(
         // may not share.
         Err(payload) => Err(match kernels.form {
             OperandForm::Extern => EmbeddingError::RunValue {
-                source: bound.text.clone(),
+                source: bound.text.to_string(),
                 message: panic_payload_message(&payload),
             },
             OperandForm::Literal => EmbeddingError::NodeEvalPanic {
                 node_name: "(unknown)".to_string(),
                 message: panic_payload_message(&payload),
-                source: bound.text.clone(),
+                source: bound.text.to_string(),
             },
         }),
     }
@@ -1718,18 +1743,18 @@ enum Found {
 /// from, or as a new one.
 fn keep_local(
     table: &mut std::collections::HashMap<String, TextLocal>,
-    bound: &crate::kernel::interp::BoundOperands,
+    bound: &BoundRef<'_>,
     literals: LiteralOperands,
     tags: Box<[OperandTag]>,
     local: BoundLocal,
 ) {
-    let text = match table.get_mut(bound.text.as_str()) {
+    let text = match table.get_mut(bound.text) {
         Some(text) => text,
         None => {
             if table.len() >= CONST_EXPR_CACHE_CAP {
                 table.clear();
             }
-            table.entry(bound.text.clone()).or_insert(TextLocal {
+            table.entry(bound.text.to_string()).or_insert(TextLocal {
                 literals,
                 programs: Vec::new(),
             })
@@ -1739,7 +1764,7 @@ fn keep_local(
         held.len() == tags.len()
             && held
                 .iter()
-                .zip(&bound.operands)
+                .zip(bound.operands)
                 .all(|(tag, (_, value))| tag.holds(value))
     };
     match text.programs.iter_mut().find(|(held, _)| same(held)) {
@@ -1758,15 +1783,12 @@ fn keep_local(
 /// and a wire differ, read from the parsed expression once per process
 /// for each text and operand names ([`BOUND_LITERALS_CACHE`]). A text
 /// that does not parse has none; its build refuses it.
-fn literal_operands(
-    bound: &crate::kernel::interp::BoundOperands,
-    form: OperandForm,
-) -> LiteralOperands {
+fn literal_operands(bound: &BoundRef<'_>, form: OperandForm) -> LiteralOperands {
     if form == OperandForm::Literal {
         return LiteralOperands::All;
     }
-    let mut key = bound.text.clone();
-    for (name, _) in &bound.operands {
+    let mut key = bound.text.to_string();
+    for (name, _) in bound.operands {
         key.push('\0');
         key.push_str(name);
     }
@@ -1801,7 +1823,7 @@ fn literal_operands(
 /// The process's [`BoundEntry`] for `bound` with its operands standing
 /// as `tags`, built and kept when it has none.
 fn bound_entry(
-    bound: &crate::kernel::interp::BoundOperands,
+    bound: &BoundRef<'_>,
     tags: &[OperandTag],
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
 ) -> Result<BoundEntry, EmbeddingError> {
@@ -1810,7 +1832,7 @@ fn bound_entry(
     // Each operand's name is in the text, in order, so its tag follows
     // the text in the same order.
     let mut key = String::with_capacity(bound.text.len() + 24 * tags.len());
-    key.push_str(&bound.text);
+    key.push_str(bound.text);
     for tag in tags {
         key.push('\0');
         let _ = match tag {
@@ -1840,12 +1862,12 @@ fn bound_entry(
 /// makes a literal substituted in the parsed program, and an `extern`
 /// declared for each other.
 fn build_bound_expr(
-    bound: &crate::kernel::interp::BoundOperands,
+    bound: &BoundRef<'_>,
     tags: &[OperandTag],
     ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
 ) -> Result<BoundEntry, EmbeddingError> {
     let text = format!("\nout := {}", bound.text);
-    let mut ast = parse_polydat(&text).map_err(|e| parse_error(&bound.text, e))?;
+    let mut ast = parse_polydat(&text).map_err(|e| parse_error(bound.text, e))?;
     let operands: std::collections::HashMap<&str, &crate::ast::Value> = bound
         .operands
         .iter()
@@ -1876,14 +1898,14 @@ fn build_bound_expr(
     let mut options = CompileOptions::default().ledger(ledger.clone());
     options.evaluation = true;
     let kernel = compile_interpreter_ast(&ast, &text, &options)
-        .map_err(|e| classify_compile_error(&bound.text, e))?;
+        .map_err(|e| classify_compile_error(bound.text, e))?;
     if externs.is_empty() {
         return kernel
             .get_constant("out")
             .cloned()
             .map(BoundEntry::Folded)
             .ok_or_else(|| EmbeddingError::LifecycleMismatch {
-                source: bound.text.clone(),
+                source: bound.text.to_string(),
                 dynamic_inputs: kernel.program().input_names(),
             });
     }

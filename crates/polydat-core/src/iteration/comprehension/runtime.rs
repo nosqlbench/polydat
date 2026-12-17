@@ -76,6 +76,7 @@ use std::sync::Arc;
 use crate::ast::Value;
 use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::cardinality::{CardinalityClass, Interval, ProductMeasure};
+use crate::iteration::comprehension::eval::{ResolvedSource, ResolvedValues, resolve_source};
 use crate::iteration::comprehension::eval_source::{EvalContext, NoneRead, evaluate_reading};
 use crate::iteration::comprehension::measure::AxisMeasure;
 use crate::iteration::comprehension::metadata::{IndexFn, cycle_length};
@@ -343,7 +344,7 @@ pub(crate) fn evaluate_indexed_kept(
     kept: &SourceKernels,
 ) -> Result<IndexedTuples, RuntimeError> {
     let comp = comp.tree();
-    let mut state = EvalState::new_kept(comp, scope, &kept.leaves);
+    let mut state = EvalState::new_kept(comp, scope, kept);
     let (node, _) = state.index_node(comp, &[])?;
     Ok(IndexedTuples { node })
 }
@@ -358,29 +359,51 @@ pub(crate) fn evaluate_indexed_kept(
 /// Each evaluation takes a kernel out while it evaluates, so two threads
 /// evaluating through one set each use a kernel of their own. A clone
 /// holds no kernel of the original's.
+///
+/// Beside each leaf's kernels is its source's text read once, when the
+/// set is made, into the form the cascade of source forms takes for it
+/// ([`ResolvedSource`]), where the text has one: an evaluation of that
+/// leaf runs straight from the form and reads no text.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SourceKernels {
     leaves: Vec<crate::dsl::compile::BoundKernels>,
+    resolved: Vec<Option<ResolvedSource>>,
 }
 
 impl SourceKernels {
-    /// No kernel yet, one per-cycle set for each leaf clause of `comp`.
+    /// No kernel yet, one per-cycle set for each leaf clause of `comp`,
+    /// and each leaf's source resolved where its text has a form
+    /// ([`resolve_source`]).
     pub(crate) fn of(comp: &Validated) -> Self {
-        fn count(node: &Comprehension) -> usize {
+        fn walk(node: &Comprehension, out: &mut Vec<Option<ResolvedSource>>) {
             match node {
-                Comprehension::Clause { .. } => 1,
+                Comprehension::Clause { source, .. } => out.push(match source {
+                    Source::Generator { expr, .. } => resolve_source(expr),
+                    Source::WorkloadParamList { name, .. } => {
+                        resolve_source(&format!("{{{name}}}"))
+                    }
+                    _ => None,
+                }),
                 Comprehension::Cartesian { children }
                 | Comprehension::Zip { children, .. }
-                | Comprehension::Union { children } => children.iter().map(count).sum(),
+                | Comprehension::Union { children } => {
+                    for child in children {
+                        walk(child, out);
+                    }
+                }
                 Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
-                    count(child)
+                    walk(child, out)
                 }
             }
         }
+        let mut resolved = Vec::new();
+        walk(comp.tree(), &mut resolved);
         SourceKernels {
-            leaves: (0..count(comp.tree()))
+            leaves: resolved
+                .iter()
                 .map(|_| crate::dsl::compile::BoundKernels::per_cycle())
                 .collect(),
+            resolved,
         }
     }
 }
@@ -1061,10 +1084,11 @@ pub struct EvaluatedIteration {
 
 /// The kernels each leaf clause of an evaluation evaluates its source's
 /// expressions in, by the leaf's position in tree order: the
-/// evaluation's own, or ones its caller keeps ([`SourceKernels`]).
+/// evaluation's own, or ones its caller keeps with each leaf's resolved
+/// source ([`SourceKernels`]).
 enum LeafKernels<'a> {
     Own(Vec<crate::dsl::compile::BoundKernels>),
-    Kept(&'a [crate::dsl::compile::BoundKernels]),
+    Kept(&'a SourceKernels),
 }
 
 impl LeafKernels<'_> {
@@ -1072,7 +1096,16 @@ impl LeafKernels<'_> {
     fn leaf(&self, index: usize) -> &crate::dsl::compile::BoundKernels {
         match self {
             LeafKernels::Own(kernels) => &kernels[index],
-            LeafKernels::Kept(kernels) => &kernels[index],
+            LeafKernels::Kept(kept) => &kept.leaves[index],
+        }
+    }
+
+    /// The resolved source of the leaf at `index`, where its caller
+    /// keeps one.
+    fn resolved(&self, index: usize) -> Option<&ResolvedSource> {
+        match self {
+            LeafKernels::Own(_) => None,
+            LeafKernels::Kept(kept) => kept.resolved[index].as_ref(),
         }
     }
 }
@@ -1100,31 +1133,45 @@ impl KernelForm {
     }
 }
 
+/// One leaf clause of an evaluation, in tree order: which clause it is,
+/// and what it yielded. Its report ([`ClauseYield`]) is made from it
+/// when the evaluation is reported ([`EvalState::finish`]), so an
+/// evaluation that is not reported writes no text.
+struct Leaf<'a> {
+    /// The address of the clause's own `Source` inside the borrowed
+    /// tree, which is what distinguishes two clauses that share a name
+    /// across the branches of a union.
+    at: usize,
+    /// The clause's element name.
+    var: &'a str,
+    /// The clause's source.
+    source: &'a Source,
+    /// How many evaluations it stands for.
+    evaluations: usize,
+    /// How many values those produced.
+    values: usize,
+    /// The names whose reads of None made an evaluation yield nothing.
+    none_reads: Vec<NoneRead>,
+}
+
 struct EvalState<'a> {
     /// Where names resolve: the body's kernel with the parent's cascaded
     /// wires bound; a tuple's own bindings are layered in front per use.
     scope: &'a dyn Lookup,
     /// How the kernels this evaluation makes write their operands.
     form: KernelForm,
-    /// Per leaf clause, what it yielded. Seeded from the tree before
-    /// evaluation so a clause never reached is present with zero
-    /// evaluations rather than absent.
-    yields: Vec<ClauseYield>,
-    /// Per leaf clause, parallel to `yields`, the names whose reads of
-    /// None made an evaluation yield nothing.
-    none_reads: Vec<Vec<NoneRead>>,
-    /// Per leaf clause, parallel to `yields`, the kernels its source's
+    /// Per leaf clause, in tree order, which it is and what it yielded.
+    /// Seeded from the tree before evaluation so a clause never reached
+    /// is present with zero evaluations rather than absent.
+    leaves: Vec<Leaf<'a>>,
+    /// Per leaf clause, parallel to `leaves`, the kernels its source's
     /// expressions are evaluated in, kept across its evaluations (once
     /// per tuple of the axes before it), so each evaluation writes its
     /// operands and pulls, and builds nothing; or, where the caller
     /// keeps them across evaluations of the whole comprehension
-    /// ([`evaluate_indexed_kept`]), the caller's.
+    /// ([`evaluate_indexed_kept`]), the caller's, with each leaf's
+    /// resolved source.
     kernels: LeafKernels<'a>,
-    /// Leaf identity → index into `yields`. Keyed by the address of the
-    /// clause's own `Source` inside the borrowed tree, which is what
-    /// distinguishes two clauses that share a name across the branches
-    /// of a union.
-    by_leaf: std::collections::HashMap<usize, usize>,
     /// How many evaluations the node being evaluated stands for. The
     /// reference evaluator evaluates a cartesian's later axis once per
     /// tuple of the axes before it; the index-addressed evaluator
@@ -1135,41 +1182,33 @@ struct EvalState<'a> {
 impl<'a> EvalState<'a> {
     /// Seed one entry per leaf clause, in tree order, each with kernels
     /// of `form`.
-    fn new(comp: &Comprehension, scope: &'a dyn Lookup, form: KernelForm) -> Self {
+    fn new(comp: &'a Comprehension, scope: &'a dyn Lookup, form: KernelForm) -> Self {
         let mut state = EvalState {
             scope,
             form,
-            yields: Vec::new(),
-            none_reads: Vec::new(),
+            leaves: Vec::new(),
             kernels: LeafKernels::Own(Vec::new()),
-            by_leaf: std::collections::HashMap::new(),
             mult: 1,
         };
         state.enumerate_leaves(comp);
         state
     }
 
-    /// [`Self::new`] per cycle, each leaf's kernels `kept`'s, in tree
-    /// order, when `kept` holds one set per leaf, and the state's own
-    /// otherwise.
-    fn new_kept(
-        comp: &Comprehension,
-        scope: &'a dyn Lookup,
-        kept: &'a [crate::dsl::compile::BoundKernels],
-    ) -> Self {
+    /// [`Self::new`] per cycle, each leaf's kernels and resolved source
+    /// `kept`'s, in tree order, when `kept` holds one set per leaf, and
+    /// the state's own otherwise.
+    fn new_kept(comp: &'a Comprehension, scope: &'a dyn Lookup, kept: &'a SourceKernels) -> Self {
         let mut state = EvalState {
             scope,
             form: KernelForm::PerCycle,
-            yields: Vec::new(),
-            none_reads: Vec::new(),
+            leaves: Vec::new(),
             kernels: LeafKernels::Kept(kept),
-            by_leaf: std::collections::HashMap::new(),
             mult: 1,
         };
         state.enumerate_leaves(comp);
-        if kept.len() != state.yields.len() {
+        if kept.leaves.len() != state.leaves.len() {
             state.kernels = LeafKernels::Own(
-                (0..state.yields.len())
+                (0..state.leaves.len())
                     .map(|_| KernelForm::PerCycle.kernels())
                     .collect(),
             );
@@ -1180,29 +1219,38 @@ impl<'a> EvalState<'a> {
     /// The evaluation's report: the tuples with each clause's yield, and
     /// each clause's None reads beside it.
     fn finish(self, tuples: Vec<RuntimeTuple>) -> (EvaluatedIteration, NoneReads) {
+        let (clauses, per_clause) = self
+            .leaves
+            .into_iter()
+            .map(|leaf| {
+                (
+                    ClauseYield {
+                        var: leaf.var.to_string(),
+                        source: leaf.source.to_text(),
+                        evaluations: leaf.evaluations,
+                        values: leaf.values,
+                    },
+                    leaf.none_reads,
+                )
+            })
+            .unzip();
         (
-            EvaluatedIteration {
-                tuples,
-                clauses: self.yields,
-            },
-            NoneReads {
-                per_clause: self.none_reads,
-            },
+            EvaluatedIteration { tuples, clauses },
+            NoneReads { per_clause },
         )
     }
 
-    fn enumerate_leaves(&mut self, node: &Comprehension) {
+    fn enumerate_leaves(&mut self, node: &'a Comprehension) {
         match node {
             Comprehension::Clause { name, source } => {
-                self.by_leaf
-                    .insert(std::ptr::from_ref(source) as usize, self.yields.len());
-                self.yields.push(ClauseYield {
-                    var: name.clone(),
-                    source: source.to_text(),
+                self.leaves.push(Leaf {
+                    at: std::ptr::from_ref(source) as usize,
+                    var: name,
+                    source,
                     evaluations: 0,
                     values: 0,
+                    none_reads: Vec::new(),
                 });
-                self.none_reads.push(Vec::new());
                 if let LeafKernels::Own(kernels) = &mut self.kernels {
                     kernels.push(self.form.kernels());
                 }
@@ -1219,24 +1267,96 @@ impl<'a> EvalState<'a> {
             }
         }
     }
+}
+
+impl EvalState<'_> {
+    /// The position of the leaf whose source is `source`, in tree order.
+    fn leaf_of(&self, source: &Source) -> Option<usize> {
+        let at = std::ptr::from_ref(source) as usize;
+        self.leaves.iter().position(|leaf| leaf.at == at)
+    }
 
     /// Record the evaluations of a leaf, the values each produced, and
     /// the names whose reads of None made it yield nothing: one
     /// evaluation standing for `mult` identical ones.
     fn record_yield(&mut self, source: &Source, values: usize, reads_none: Vec<NoneRead>) {
-        if let Some(&i) = self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
-            let clause = &mut self.yields[i];
-            clause.evaluations = clause.evaluations.saturating_add(self.mult);
-            clause.values = clause
-                .values
-                .saturating_add(values.saturating_mul(self.mult));
+        if let Some(i) = self.leaf_of(source) {
+            let mult = self.mult;
+            let leaf = &mut self.leaves[i];
+            leaf.evaluations = leaf.evaluations.saturating_add(mult);
+            leaf.values = leaf.values.saturating_add(values.saturating_mul(mult));
             if !reads_none.is_empty() {
-                let reads = &mut self.none_reads[i];
-                reads.extend(reads_none);
-                reads.sort();
-                reads.dedup();
+                leaf.none_reads.extend(reads_none);
+                leaf.none_reads.sort();
+                leaf.none_reads.dedup();
             }
         }
+    }
+
+    /// What the resolved source of the leaf `source` yields, read with
+    /// `prefix` in front of the scope, as an indexed evaluation holds it
+    /// when `indexed` ([`ResolvedSource::evaluate`]); `None` where the
+    /// leaf has no resolved source or it answers no values, which the
+    /// cascade then evaluates and reports. In a build with debug
+    /// assertions the cascade evaluates every source the form answers
+    /// too, and the two must agree.
+    fn resolved_values(
+        &self,
+        source: &Source,
+        prefix: &[(String, Value)],
+        indexed: bool,
+    ) -> Option<ResolvedValues> {
+        let i = self.leaf_of(source)?;
+        let resolved = self.kernels.resolved(i)?;
+        let scope = crate::kernel::interp::Layered::new(prefix, self.scope);
+        let kernels = self.kernels.leaf(i);
+        let values = resolved.evaluate(&scope, kernels, indexed)?;
+        #[cfg(debug_assertions)]
+        self.check_resolved(source, &scope, kernels, &values);
+        Some(values)
+    }
+
+    /// That the cascade reads `source` in `scope` as its resolved form
+    /// read it, `values`: the same values, each of the same type and
+    /// bits, and an integer range held by the same bounds.
+    #[cfg(debug_assertions)]
+    fn check_resolved(
+        &self,
+        source: &Source,
+        scope: &dyn Lookup,
+        kernels: &crate::dsl::compile::BoundKernels,
+        values: &ResolvedValues,
+    ) {
+        let text = match source {
+            Source::Generator { expr, .. } => expr.clone(),
+            Source::WorkloadParamList { name, .. } => format!("{{{name}}}"),
+            _ => return,
+        };
+        if let ResolvedValues::Range(range) = values {
+            let cascade = crate::iteration::comprehension::eval::evaluate_spec_int_range(
+                &text, scope, kernels,
+            );
+            assert!(
+                matches!(cascade, Ok(Some(r)) if r == *range),
+                "the resolved source `{text}` holds {range:?}, and the cascade {cascade:?}"
+            );
+            return;
+        }
+        let listed = match values {
+            ResolvedValues::Values(values) => values.clone(),
+            ResolvedValues::List(list) => {
+                crate::iteration::comprehension::source_values::iteration_interior(list)
+                    .unwrap_or_default()
+            }
+            ResolvedValues::Range(_) => unreachable!("checked above"),
+        };
+        let cascade =
+            crate::iteration::comprehension::eval::evaluate_spec_bound(&text, scope, kernels);
+        let shown = |values: &[Value]| format!("{values:?}");
+        assert!(
+            matches!(&cascade, Ok(c) if shown(c) == shown(&listed)),
+            "the resolved source `{text}` yields {listed:?}, and the cascade {cascade:?}"
+        );
     }
 }
 
@@ -1317,14 +1437,30 @@ impl EvalState<'_> {
         source: &Source,
         prefix: &[(String, Value)],
     ) -> Result<crate::iteration::comprehension::eval_source::EvaluatedSource, RuntimeError> {
+        // A source its owner resolved runs from its form, reading no
+        // text; one the form answers no values for is the cascade's.
+        if let Some(values) = self.resolved_values(source, prefix, false) {
+            let values = values.into_values();
+            self.record_yield(source, values.len(), Vec::new());
+            let n = values.len() as u64;
+            return Ok(
+                crate::iteration::comprehension::eval_source::EvaluatedSource {
+                    values,
+                    cardinality: n,
+                    index_fn: IndexFn::Lattice {
+                        axis_sizes: vec![n],
+                    },
+                },
+            );
+        }
         let ctx = EvalContext {
             var_name: name,
             scope: self.scope,
             prefix,
         };
         let fresh;
-        let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
-            Some(&i) => self.kernels.leaf(i),
+        let kernels = match self.leaf_of(source) {
+            Some(i) => self.kernels.leaf(i),
             None => {
                 fresh = self.form.kernels();
                 &fresh
@@ -1942,8 +2078,8 @@ impl EvalState<'_> {
         }
         let scope = crate::kernel::interp::Layered::new(prefix, self.scope);
         let fresh;
-        let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
-            Some(&i) => self.kernels.leaf(i),
+        let kernels = match self.leaf_of(source) {
+            Some(i) => self.kernels.leaf(i),
             None => {
                 fresh = self.form.kernels();
                 &fresh
@@ -1960,7 +2096,36 @@ impl EvalState<'_> {
         source: &Source,
         prefix: &[(String, Value)],
     ) -> Result<(Indexed, Option<IndexFn>), RuntimeError> {
+        // A source its owner resolved runs from its form: a list read by
+        // name or computed is held whole, a range by its bounds, any other
+        // source by its values. One the form answers no values for is
+        // read below, by the cascade, which reports it.
+        let resolved = match self.resolved_values(source, prefix, true) {
+            Some(ResolvedValues::List(list)) => {
+                self.record_yield(source, typed_len(&list) as usize, Vec::new());
+                Some(ClauseValues::Typed(list))
+            }
+            Some(ResolvedValues::Range(range)) => {
+                self.record_yield(source, range.count as usize, Vec::new());
+                Some(ClauseValues::Range {
+                    lo: range.start,
+                    step: range.step,
+                    len: range.count,
+                    kind: Some(if range.signed {
+                        crate::iteration::comprehension::source::LiteralKind::I64
+                    } else {
+                        crate::iteration::comprehension::source::LiteralKind::U64
+                    }),
+                })
+            }
+            Some(ResolvedValues::Values(values)) => {
+                self.record_yield(source, values.len(), Vec::new());
+                Some(ClauseValues::List(values))
+            }
+            None => None,
+        };
         let values = match source {
+            _ if resolved.is_some() => resolved.expect("matched as some"),
             // A range's values are its bounds; the source's own
             // evaluation would hold every value.
             Source::IntRange { lo, hi, step } => {

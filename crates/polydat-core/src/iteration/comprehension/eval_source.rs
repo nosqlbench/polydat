@@ -275,9 +275,9 @@ fn evaluate_spec_source(
     ctx: Option<&EvalContext<'_>>,
     kernels: &BoundKernels,
 ) -> Result<(EvaluatedSource, Vec<NoneRead>), EvalError> {
-    let spec_text = match source {
-        Source::Generator { expr, .. } => expr.clone(),
-        Source::WorkloadParamList { name, .. } => format!("{{{name}}}"),
+    let spec_text: std::borrow::Cow<'_, str> = match source {
+        Source::Generator { expr, .. } => expr.as_str().into(),
+        Source::WorkloadParamList { name, .. } => format!("{{{name}}}").into(),
         _ => unreachable!("only spec-text sources"),
     };
     // A context-free generator evaluates in the empty
@@ -319,7 +319,7 @@ fn evaluate_spec_source(
         Err(failure) => Err(EvalError::EvalFailed {
             var: var_name.to_string(),
             message: spec_error(&spec_text, failure).to_string(),
-            source: spec_text,
+            source: spec_text.into_owned(),
         }),
     }
 }

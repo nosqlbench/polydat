@@ -660,6 +660,24 @@ it stands:
   argument or bound, `fib({n})` and `0..{n}`, is its value with no
   expression built, and an expression whose operands are all literals
   is folded once.
+
+  A fold's program also reads each source's text once, when it is
+  built, into the form the reading above takes for it on every
+  evaluation (`iteration::comprehension::eval::ResolvedSource`): a name,
+  bare or a whole placeholder of a plain name; a projection; a range,
+  with its bounds' and step's expressions; a named generator, with its
+  arguments' expressions; any other expression, with the bare names it
+  reads. An evaluation runs from the form: it reads the names, writes
+  each expression's operands and pulls, and holds a list it reads whole
+  by the list. A text with a placeholder that substitutes text
+  (`pre_{size}`), whose form can change with the value, a placeholder
+  inside an expression, a quoted string, a list, the cursor form, a set
+  operator, a sequencer and a partition call keep the reading above. The
+  form makes the reading's choice on every input: where the reading
+  would answer anything but values (a read of None, a refusal), the
+  reading itself evaluates the source, so what it reports is unchanged,
+  and a build with debug assertions evaluates every source both ways and
+  holds them equal.
 - **Anything else substitutes text.** A placeholder that is part of a
   larger token (`pre_{size}`, `{a}.{b}`, `{n}k`) or inside a quoted
   string (`'table_{region}'`, `"a_{x}, b_{x}"`) writes the value's

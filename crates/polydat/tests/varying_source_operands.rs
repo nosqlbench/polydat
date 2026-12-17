@@ -304,3 +304,66 @@ fn an_operand_is_typed_as_its_wire() {
         );
     }
 }
+
+/// A fold reads each source's text once, into the form its evaluation
+/// takes, and runs each evaluation from it: a name, a whole placeholder
+/// of one, a record's member, an expression, a range with computed
+/// bounds and a named generator each fold what the same source read
+/// from its text yields, on every engine; a list wire that is None
+/// yields nothing. In a build with debug assertions each evaluation of
+/// a resolved source is checked against the reading of its text.
+#[test]
+fn a_folds_resolved_sources_fold_what_their_text_yields() {
+    let src = "input cycle: u64\n\
+               extern vals: vec_u64 = [5, 6, 7, 8]\n\
+               pair(xs: vec_u64, n: u64) -> (xs: vec_u64, n: u64) := {\n    xs := xs\n    n := n\n}\n\
+               rec := pair(vals, cycle)\n\
+               gone := value_if(cycle % 2 == 0, vals)\n\
+               named := fold(for x in vals, u64_add(_, _), cycle)\n\
+               placed := fold(for x in {vals}, u64_add(_, _), cycle)\n\
+               member := fold(for x in rec.xs, u64_add(_, _), cycle)\n\
+               sliced := fold(for x in vals[1..(cycle % 3 + 1)], u64_add(_, _), cycle)\n\
+               ranged := fold(for x in 0..(cycle % 4), u64_add(_, _), cycle)\n\
+               fibs := fold(for x in fib(cycle % 4), u64_add(_, _), cycle)\n\
+               maybe := fold(for x in gone, u64_add(_, _), cycle)\n";
+    let vals = [5u64, 6, 7, 8];
+    for engine in engines() {
+        let Some(mut k) = build(src, engine) else {
+            continue;
+        };
+        for cycle in 0..8u64 {
+            k.put_coordinates(&[cycle]);
+            let whole = vals.iter().sum::<u64>() + cycle;
+            assert_eq!(k.pull("named"), Value::U64(whole), "{engine} cycle {cycle}");
+            assert_eq!(
+                k.pull("placed"),
+                Value::U64(whole),
+                "{engine} cycle {cycle}"
+            );
+            assert_eq!(
+                k.pull("member"),
+                Value::U64(whole),
+                "{engine} cycle {cycle}"
+            );
+            let hi = (cycle % 3 + 1) as usize;
+            assert_eq!(
+                k.pull("sliced"),
+                Value::U64(vals[1..hi].iter().sum::<u64>() + cycle),
+                "{engine} cycle {cycle}"
+            );
+            assert_eq!(
+                k.pull("ranged"),
+                Value::U64((0..cycle % 4).sum::<u64>() + cycle),
+                "{engine} cycle {cycle}"
+            );
+            assert_eq!(
+                k.pull("fibs"),
+                Value::U64(fib(cycle % 4).iter().sum::<u64>() + cycle),
+                "{engine} cycle {cycle}"
+            );
+            if cycle % 2 == 0 {
+                assert_eq!(k.pull("maybe"), Value::U64(whole), "{engine} cycle {cycle}");
+            }
+        }
+    }
+}

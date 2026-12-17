@@ -8,18 +8,18 @@
         "conversions/interpreter": 1626.0,
         "conversions/native": 1288.0,
         "conversions/pure-native": 1698.0,
-        "folds/closures": 32177.1,
-        "folds/interpreter": 39001.1,
-        "folds/native": 31037.1,
-        "folds/pure-native": 30950.1,
+        "folds/closures": 15319.1,
+        "folds/interpreter": 22208.1,
+        "folds/native": 14179.1,
+        "folds/pure-native": 14092.1,
         "ladder/closures": 2141.0,
         "ladder/interpreter": 1755.0,
         "ladder/native": 1010.0,
         "ladder/pure-native": 921.0,
-        "moving_folds/closures": 64662.3,
-        "moving_folds/interpreter": 70596.3,
-        "moving_folds/native": 63655.3,
-        "moving_folds/pure-native": 63568.3
+        "moving_folds/closures": 19601.1,
+        "moving_folds/interpreter": 25280.1,
+        "moving_folds/native": 18598.1,
+        "moving_folds/pure-native": 18511.1
       },
       "toolchain": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
     }
