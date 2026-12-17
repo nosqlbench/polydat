@@ -1286,6 +1286,11 @@ pub fn by_category() -> Vec<(FuncCategory, Vec<FuncSig>)> {
 /// registered functions and the [`Overload`] names. A function whose
 /// name begins `__`, the catalog's adapters (`__f64_to_i64`), is the
 /// compiler's and is never suggested.
+///
+/// Among names equally close, the one first in name order is answered,
+/// so the suggestion is the same on every platform: the registry's own
+/// order is the order its entries were linked in, which differs from
+/// one target to the next.
 pub fn suggest_function(name: &str) -> Option<&'static str> {
     let reg = registry();
     let names = reg
@@ -1296,7 +1301,7 @@ pub fn suggest_function(name: &str) -> Option<&'static str> {
     let mut best: Option<(&str, usize)> = None;
     for candidate in names {
         let dist = edit_distance(name, candidate);
-        if dist <= 3 && (best.is_none() || dist < best.unwrap().1) {
+        if dist <= 3 && best.is_none_or(|(held, least)| (dist, candidate) < (least, held)) {
             best = Some((candidate, dist));
         }
     }
