@@ -309,8 +309,19 @@ fn every_kind_of_program_returns_the_mappings_it_made() {
         &CompileOptions::default().engine(Engine::Interpreter(JitMode::Off)),
     )
     .expect("the parent compiles");
+    // Tiles, whose render step once kept its program for good, on every
+    // engine and provenance mode; the other kinds on one configuration
+    // of each engine, since what holds their code does not vary with the
+    // provenance mode and the full matrix took two minutes.
     for engine in every_engine() {
         assert_flat("tiles and their forks", engine, |n| render_tiles(engine, n));
+    }
+    for engine in [
+        Engine::Interpreter(JitMode::Auto),
+        Engine::Closures(Provenance::Raw),
+        Engine::Native(Provenance::Raw),
+        Engine::PureNative(Provenance::Raw),
+    ] {
         assert_flat("refused builds", engine, |n| refuse(engine, n));
         assert_flat("fold bodies", engine, |n| {
             let source = fold_program(n);
