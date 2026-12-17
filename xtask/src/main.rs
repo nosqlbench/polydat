@@ -244,8 +244,8 @@ const LANES: &[Lane] = &[
         ],
     },
     // The release profile builds beside the debug one in the workspace's
-    // `target`, under a lock of its own, and the drift guard reads the
-    // binary from there.
+    // `target`, under a lock of its own. The lane ends by building the
+    // binary the drift guard measures, so [`DRIFT_GUARD`] has it ready.
     Lane {
         name: "release",
         target_dir: None,
@@ -260,7 +260,7 @@ const LANES: &[Lane] = &[
                     "--all-targets",
                 ],
             ),
-            drift_guard("per-cycle drift guard"),
+            check("release binary", RELEASE_BINARY),
         ],
     },
     // Each published crate, packed as crates.io will receive it and
@@ -279,6 +279,12 @@ const LANES: &[Lane] = &[
         )],
     },
 ];
+
+/// The check that runs alone, after every lane has passed: it counts
+/// instructions per cycle, and a count taken while the lanes build and
+/// test on every core has read a few percent high on the rungs that
+/// take a lock.
+const DRIFT_GUARD: Check = drift_guard("per-cycle drift guard");
 
 /// Where each check's output is kept, relative to the workspace root:
 /// the lanes run at once, so a check writes to a file of its own and
@@ -374,12 +380,12 @@ enum Depth {
 }
 
 /// Run [`FORMAT`], then every lane of [`LANES`] at once, each lane's
-/// checks in order. A lane stops at its first failing check, and the
+/// checks in order, then [`DRIFT_GUARD`] alone. A lane stops at its first failing check, and the
 /// other lanes stop before their next one. Each check's time is
 /// printed as it finishes. Returns whether all of them passed.
 fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
     let started = Instant::now();
-    let total = 1 + LANES.iter().map(|lane| lane.checks.len()).sum::<usize>();
+    let total = 2 + LANES.iter().map(|lane| lane.checks.len()).sum::<usize>();
     let logs = root.join(LOG_DIR);
     if let Err(e) = std::fs::create_dir_all(&logs) {
         eprintln!("could not create {}: {e}", logs.display());
@@ -415,14 +421,19 @@ fn gate(root: &Path, tree: Tree, depth: Depth) -> bool {
             .filter_map(|lane| lane.join().expect("a lane does not panic"))
             .collect()
     });
-    let took = minutes(started.elapsed());
     if !failures.is_empty() {
         eprintln!(
-            "\nthe release gate failed at: {} (after {took})",
-            failures.join(", ")
+            "\nthe release gate failed at: {} (after {})",
+            failures.join(", "),
+            minutes(started.elapsed())
         );
         return false;
     }
+    if !run_check(root, &logs, "alone", None, &DRIFT_GUARD, tree, depth) {
+        eprintln!("\nthe release gate failed at: {}", DRIFT_GUARD.name);
+        return false;
+    }
+    let took = minutes(started.elapsed());
     match depth {
         Depth::Full => eprintln!("\n==> release gate passed ({total} checks) in {took}"),
         Depth::Quick => eprintln!(
