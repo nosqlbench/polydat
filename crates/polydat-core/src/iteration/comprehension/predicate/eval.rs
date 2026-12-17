@@ -95,8 +95,12 @@ struct BoundNode {
     text: String,
     /// Each operand's name in [`Self::text`], in order.
     operands: Vec<String>,
-    /// The name each operand reads, in the same order.
+    /// The name each operand reads, in the same order: a record
+    /// member's path the wire it flattens to (`rec__n` for `{rec.n}`).
     names: Vec<String>,
+    /// Each operand's placeholder body as written (`rec.n`), in the
+    /// same order, which a refusal names.
+    written: Vec<String>,
 }
 
 /// A value a predicate compares.
@@ -186,7 +190,7 @@ impl CompiledPredicate {
                     let written = |text: String| {
                         node.operands
                             .iter()
-                            .zip(&node.names)
+                            .zip(&node.written)
                             .rev()
                             .fold(text, |t, (operand, name)| {
                                 t.replace(operand, &format!("{{{name}}}"))
@@ -252,7 +256,7 @@ impl CompiledPredicate {
         if let Some(bound) = self.bound.iter().find(|b| b.span == node.span) {
             let mut operands: Vec<(String, Value)> = Vec::with_capacity(bound.names.len());
             for (operand, name) in bound.operands.iter().zip(&bound.names) {
-                match layered.lookup(name) {
+                match lookup_wire(layered, name) {
                     None | Some(Value::None) => return Ok(None),
                     Some(value) => operands.push((operand.clone(), value)),
                 }
@@ -268,7 +272,15 @@ impl CompiledPredicate {
         // argument, is bound to the value it reads, which reaches the
         // call as it is and never as text (comprehension_forms.md
         // §3.1.5).
-        let bound = bind_operands(text, |name| match layered.lookup(name) {
+        // A record member's path reads the wire it flattens to.
+        let read = |name: &str| {
+            if name.contains('.') {
+                lookup_wire(layered, &wire_of(name))
+            } else {
+                lookup_wire(layered, name)
+            }
+        };
+        let bound = bind_operands(text, |name| match read(name) {
             None | Some(Value::None) => {
                 none.set(true);
                 None
@@ -346,7 +358,11 @@ impl CompiledPredicate {
                 let Some(value) = element(name, tuple, scope) else {
                     return Ok(None);
                 };
-                scalar(&value).ok_or_else(|| not_scalar(&format!("{{{name}}}"), &value))?
+                scalar(&value).ok_or_else(|| {
+                    // The element as written: a member's path as its path.
+                    let written = node.text(&self.text).trim_matches(['(', ')', ' ']);
+                    not_scalar(written, &value)
+                })?
             }
             PredicateKind::Literal(literal) => match literal {
                 PredicateLiteral::Int(n) => Scalar::Int(*n),
@@ -430,14 +446,16 @@ fn collect_bound(
             if bare.contains(&node.span) {
                 return;
             }
-            if let Some((bound, names)) = crate::kernel::interp::operand_template(node.text(text)) {
+            if let Some((bound, written)) = crate::kernel::interp::operand_template(node.text(text))
+            {
                 out.push(BoundNode {
                     span: node.span.clone(),
                     text: bound,
-                    operands: (0..names.len())
+                    operands: (0..written.len())
                         .map(|i| format!("{}{i}", crate::kernel::interp::OPERAND_PREFIX))
                         .collect(),
-                    names,
+                    names: written.iter().map(|w| wire_of(w)).collect(),
+                    written,
                 });
             }
         }
@@ -458,9 +476,44 @@ fn with_values(message: String, operands: &[(String, Value)]) -> String {
 fn element(name: &str, tuple: &RuntimeTuple, scope: &dyn Lookup) -> Option<Value> {
     let value = match tuple.iter().find(|(n, _)| n == name) {
         Some((_, v)) => Some(v.clone()),
-        None => scope.lookup(name),
+        None => lookup_wire(scope, name),
     };
     value.filter(|v| !matches!(v, Value::None))
+}
+
+/// What `scope` binds the wire `name` to: the wire, or where the scope
+/// has no such wire and `name` is a record member's (`rec__n`), the
+/// member's dotted name, which is how a member of a record of a scope
+/// around this one reaches it (type_system.md §8.5). The dotted name is
+/// asked for only when the wire is not bound.
+// Inlined into each tuple's lookup: out of line, a lookup through the
+// layered scope an expression builds is no longer one its caller can
+// resolve, which costs every predicate expression's operand.
+#[inline(always)]
+fn lookup_wire<L: Lookup + ?Sized>(scope: &L, name: &str) -> Option<Value> {
+    match scope.lookup(name) {
+        Some(value) => Some(value),
+        None => lookup_dotted(scope, name),
+    }
+}
+
+/// [`lookup_wire`]'s read of a record member's dotted name, where the
+/// wire is not bound.
+#[cold]
+fn lookup_dotted<L: Lookup + ?Sized>(scope: &L, name: &str) -> Option<Value> {
+    (name.contains("__") && !name.starts_with("__"))
+        .then(|| scope.lookup(&name.replace("__", ".")))
+        .flatten()
+}
+
+/// The wire a placeholder's body reads: the body, or for a record
+/// member's path (`rec.n`) the wire its levels flatten to (`rec__n`).
+fn wire_of(body: &str) -> String {
+    if body.contains('.') {
+        body.replace('.', "__")
+    } else {
+        body.to_string()
+    }
 }
 
 /// The spans of the expressions under `node` that the evaluator hands to

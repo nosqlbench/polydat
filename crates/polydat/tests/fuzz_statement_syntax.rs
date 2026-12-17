@@ -33,6 +33,7 @@
 //!   zipped list wires, a record's members and a list literal beside
 //!   them, folds whose source reads a placeholder inside an expression
 //!   beside a bare name, a slice with bare bounds and a composed name,
+//!   folds whose predicate reads a record member's placeholder,
 //!   and a fold and the reducers, over a `for` ending in a
 //!   `where` or an order, as the operand of a binary and a unary
 //!   operator, under a cast and a member access, as a call's argument
@@ -554,6 +555,27 @@ const FOLDS: &[Form] = &[
          fo_pe := 2\n",
         &["fo_pa", "fo_pb", "fo_pc", "fo_pd", "fo_pe"],
     ),
+    // Folds whose predicates read a record's members through the
+    // placeholder of the member's path (comprehension_forms.md §3.1.5),
+    // as a comparison's operand, inside a call, in arithmetic and on
+    // both sides of `&&`, each against its value in closed form.
+    inlined(
+        "a fold whose predicate reads a record member's placeholder",
+        "fo_rg(lo: u64, hi: u64) -> (lo: u64, hi: u64) := {\n    lo := lo\n    hi := hi\n}\n\
+         fo_b := fo_rg((@X@) % 4, (@X@) % 4 + 3)\n\
+         fo_ma := sum_of(for i in 0..{fo_n} where {i} > {fo_b.lo}, map: to_f64(_))\n\
+         fo_mb := count_of(for i in 0..{fo_n} where {i} >= {fo_b.lo} && {i} < {fo_b.hi}, map: to_f64(_))\n\
+         fo_mc := count_of(for i in 0..{fo_n} where to_f64({i}) > to_f64({fo_b.lo}) + 0.5, map: to_f64(_))\n\
+         fo_md := count_of(for i in 0..{fo_n} where {i} * 2 >= {fo_b.hi} * 2, map: to_f64(_))\n",
+        "fo_lo := (@X@) % 4\n\
+         fo_hi := fo_lo + 3\n\
+         fo_t := max(fo_n, fo_lo + 1)\n\
+         fo_ma := to_f64(fo_t * (fo_t - 1) / 2 - fo_lo * (fo_lo + 1) / 2)\n\
+         fo_mb := max(min(fo_hi, fo_n), fo_lo) - fo_lo\n\
+         fo_mc := fo_t - (fo_lo + 1)\n\
+         fo_md := max(fo_n, fo_hi) - fo_hi\n",
+        &["fo_ma", "fo_mb", "fo_mc", "fo_md"],
+    ),
     form(
         "a module parameter of the comprehension type `for`",
         "fo_total(src: for, f: fn(...) -> f64) -> (t: f64) := {\n    t := sum_of(src, map: f) + mean_of(src, map: f)\n}\n\
@@ -1049,6 +1071,72 @@ const REFUSALS: &[(&str, &str)] = &[
     (
         "rf_none(g: fn() -> f64) -> (y: f64) := { y := g() }\nrf_a := rf_none(f64_neg)\n",
         "its parameter `g` is fn() -> f64, and `f64_neg` is fn(f64) -> f64",
+    ),
+    // A predicate expression the build cannot build over its operands'
+    // types is refused when the comprehension is built
+    // (comprehension_forms.md §10.7.0): an unknown function, a type
+    // error and a division by a written `0`; and a predicate that is no
+    // expression. Each in a `for` statement, a producer a `fold` reads
+    // and a `fold`'s source.
+    (
+        "for rf_i in 0..3 where nosuch({rf_i}) > 1 {\n    rf_q := hash(rf_i)\n}\n",
+        "predicate `nosuch({rf_i}) > 1`: unknown function: 'nosuch' in 'nosuch({rf_i})'",
+    ),
+    (
+        "rf_p := for rf_i in 0..3 where nosuch({rf_i}) > 1\nrf_a := fold(rf_p, u64_add(_, _), 0)\n",
+        "predicate `nosuch({rf_i}) > 1`: unknown function: 'nosuch' in 'nosuch({rf_i})'",
+    ),
+    (
+        "rf_a := fold(for rf_i in 0..3 where nosuch({rf_i}) > 1, u64_add(_, _), 0)\n",
+        "predicate `nosuch({rf_i}) > 1`: unknown function: 'nosuch' in 'nosuch({rf_i})'",
+    ),
+    (
+        "for rf_i in 0..3 where {rf_i} + -1 > 0 {\n    rf_q := hash(rf_i)\n}\n",
+        "`({rf_i} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "rf_p := for rf_i in 0..3 where {rf_i} + -1 > 0\nrf_a := fold(rf_p, u64_add(_, _), 0)\n",
+        "`({rf_i} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "rf_a := fold(for rf_i in 0..3 where {rf_i} + -1 > 0, u64_add(_, _), 0)\n",
+        "`({rf_i} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "for rf_i in 0..3 where {rf_i} / 0 > 1 {\n    rf_q := hash(rf_i)\n}\n",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        "rf_p := for rf_i in 0..3 where {rf_i} / 0 > 1\nrf_a := fold(rf_p, u64_add(_, _), 0)\n",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        "rf_a := fold(for rf_i in 0..3 where {rf_i} / 0 > 1, u64_add(_, _), 0)\n",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        "for rf_i in 0..3 where {rf_i} ++ 1 {\n    rf_q := hash(rf_i)\n}\n",
+        "the predicate `{rf_i} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    (
+        "rf_p := for rf_i in 0..3 where {rf_i} ++ 1\n",
+        "the predicate `{rf_i} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    (
+        "rf_a := fold(for rf_i in 0..3 where {rf_i} ++ 1, u64_add(_, _), 0)\n",
+        "the predicate `{rf_i} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    // A record member's placeholder in a predicate that the record
+    // lacks, or whose base is no record.
+    (
+        "rf_d := date_components(cycle)\nrf_a := fold(for rf_i in 0..3 where {rf_i} > {rf_d.nope}, u64_add(_, _), 0)\n",
+        "predicate placeholder `{rf_d.nope}`: `rf_d` has members `year`, `month`, `day`, `hour`, \
+         `minute`, `second`, `millis`, and no member `nope`",
+    ),
+    (
+        "rf_p := for rf_i in 0..3 where {rf_i} > {cycle.n}\nrf_a := fold(rf_p, u64_add(_, _), 0)\n",
+        "predicate placeholder `{cycle.n}`: `cycle` is neither a record nor a cursor in this \
+         scope, so it has no `n`",
     ),
 ];
 

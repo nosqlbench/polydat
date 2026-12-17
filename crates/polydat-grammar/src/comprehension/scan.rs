@@ -389,6 +389,15 @@ pub fn placeholders(text: &str) -> Vec<Placeholder> {
     out
 }
 
+/// [`placeholders`] for a reader that runs once, when a program is
+/// built (a refusal's text, a module body's renaming): kept out of line,
+/// so the inlined copy an evaluation binds its operands through is the
+/// only one a crate that reads placeholders per evaluation holds.
+#[inline(never)]
+pub fn placeholders_at_build(text: &str) -> Vec<Placeholder> {
+    placeholders(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

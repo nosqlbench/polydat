@@ -193,6 +193,8 @@ mod polydat_examples_test;
 mod polydat_files_test;
 #[path = "predicate_analyzer_soundness.rs"]
 mod predicate_analyzer_soundness;
+#[path = "predicate_members.rs"]
+mod predicate_members;
 #[path = "predicate_operands.rs"]
 mod predicate_operands;
 #[path = "program_identity.rs"]

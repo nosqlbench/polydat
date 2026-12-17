@@ -964,6 +964,36 @@ fn visit_union(
     Ok(())
 }
 
+/// `reason`, why the expression `bound` makes of the predicate `text`
+/// does not parse, with each operand's name written as the placeholder
+/// it binds (`{i}` for `__operand_0`), so the refusal names what the
+/// predicate wrote: the operands are its whole placeholders that name a
+/// name, composed ones among them, in order ([`bind_operands`]). Left as
+/// it is where the two do not pair up.
+///
+/// [`bind_operands`]: crate::kernel::interp::bind_operands
+fn as_written(text: &str, bound: &crate::kernel::interp::BoundOperands, reason: String) -> String {
+    let written: Vec<&str> = polydat_grammar::comprehension::scan::placeholders_at_build(text)
+        .into_iter()
+        .filter(|p| p.whole)
+        .map(|p| &text[p.span])
+        .filter(|w| {
+            let body = &w[1..w.len() - 1];
+            body.contains('{') || crate::kernel::interp::is_name_path(body.trim())
+        })
+        .collect();
+    if written.len() != bound.operands.len() {
+        return reason;
+    }
+    // The last first, so `__operand_1` is not read inside `__operand_10`.
+    bound
+        .operands
+        .iter()
+        .zip(&written)
+        .rev()
+        .fold(reason, |r, ((name, _), w)| r.replace(name, w))
+}
+
 fn visit_filter(predicate: &str, report: &mut ValidationReport) -> Result<(), ValidationError> {
     // V3, the predicate's names against its input's tuples and the
     // surface's scope, is `check_names`.
@@ -984,6 +1014,7 @@ fn visit_filter(predicate: &str, report: &mut ValidationReport) -> Result<(), Va
                     polydat_grammar::lexer::lex(&bound.text)
                         .and_then(polydat_grammar::parser::parse_expression)
                         .map(|_| ())
+                        .map_err(|reason| as_written(trimmed, &bound, reason))
                 });
         if let Err(reason) = reason {
             return Err(ValidationError::PredicateSyntax {

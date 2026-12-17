@@ -3430,7 +3430,8 @@ impl Compiler {
     /// ([`Self::projection_refusal`]), and a cursor's projection is read
     /// only as the whole source, so one of a cursor inside a source
     /// expression is refused; a record's member is a wire like any other,
-    /// read either way. Neither refusal is of a name a host could bind
+    /// read either way, and through a source's or a filter predicate's
+    /// placeholder of its path (`{rec.n}`). None of these refusals is of a name a host could bind
     /// later, so neither is left to V3 to warn about and read as None.
     pub(super) fn check_source_projections(
         &self,
@@ -3467,6 +3468,26 @@ impl Compiler {
             if !has(&p.wire()) && !has(&p.dotted()) {
                 return Err(at(format!(
                     "source `{}`: {}",
+                    p.dotted(),
+                    self.projection_refusal(&p)
+                )));
+            }
+        }
+        // A placeholder of a member's path (`{rec.n}`) reads the member's
+        // wire, in a source and in a predicate.
+        for p in comprehension.source_placeholder_projections() {
+            if !has(&p.wire()) && !has(&p.dotted()) {
+                return Err(at(format!(
+                    "source placeholder `{{{}}}`: {}",
+                    p.dotted(),
+                    self.projection_refusal(&p)
+                )));
+            }
+        }
+        for p in comprehension.predicate_projections() {
+            if !has(&p.wire()) && !has(&p.dotted()) {
+                return Err(at(format!(
+                    "predicate placeholder `{{{}}}`: {}",
                     p.dotted(),
                     self.projection_refusal(&p)
                 )));
@@ -5460,11 +5481,20 @@ fn compile_file_with<K: Built>(
         .map_err(KernelError::Source)?;
     // V3 (comprehension_forms.md §5): a producer's comprehension reads
     // the names of the scope its wire is bound in, which a traversal over
-    // it captures when it opens and the assembled program has.
-    let has = |name: &str| {
+    // it captures when it opens and the assembled program has. A record
+    // member's wire (`b__lo`) is the input of the member's dotted name
+    // (`b.lo`) in a body or module the record reaches from around it
+    // (type_system.md §8.5).
+    let has_name = |name: &str| {
         asm.output_type(name).is_some()
             || asm.input_type(name).is_some()
             || asm.output_names().contains(&name)
+    };
+    let has = |name: &str| {
+        has_name(name)
+            || (name.contains("__")
+                && !name.starts_with("__")
+                && asm.input_type(&name.replace("__", ".")).is_some())
     };
     for p in &producers {
         let statement = format!("{} := for {}", p.name, p.source_text);

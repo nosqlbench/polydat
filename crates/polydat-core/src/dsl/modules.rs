@@ -838,11 +838,14 @@ impl Compiler {
                             _ => None,
                         })
                         .collect();
+                    // A record parameter's member (`m_0_b__lo`) is a wire
+                    // of the record the caller passed.
                     let has = |n: &str| {
                         module_inputs.iter().any(|i| i == n)
                             || wires.iter().any(|w| w == n)
                             || n.strip_prefix(prefix)
                                 .is_some_and(|rest| internal.iter().any(|t| t == rest))
+                            || self.record_member_leaf(n).is_some()
                     };
                     // A projection is of a cursor, and a module's scope
                     // has none: one its producer reads is refused.
@@ -1648,30 +1651,69 @@ impl Compiler {
                 _ => Vec::new(),
             })
             .collect();
-        let mut text = source.to_text();
-        for name in placeholder_names(&text) {
-            let replacement = if module_inputs.contains(&name) {
-                match arg_map.get(&name) {
-                    Some(Arg::Positional(Expr::Ident(w, _)) | Arg::Named(_, Expr::Ident(w, _))) => {
-                        Some(w.clone())
-                    }
-                    Some(_) => {
-                        return Err(format!(
-                            "`for {}` reads module input `{name}` through a placeholder, so the caller must pass a wire for it",
-                            source.to_text()
-                        ));
-                    }
-                    None => None,
+        // The placeholders of `text` renamed against the caller, each
+        // naming an element of `elements` left as it is.
+        let rename = |mut text: String, elements: &[String]| -> Result<String, String> {
+            for name in placeholder_names(&text) {
+                if elements.contains(&name) {
+                    continue;
                 }
-            } else if internal.contains(&name) {
-                Some(format!("{prefix}{name}"))
-            } else {
-                None
-            };
-            if let Some(r) = replacement {
-                text = text.replace(&format!("{{{name}}}"), &format!("{{{r}}}"));
+                let replacement = if module_inputs.contains(&name) {
+                    match arg_map.get(&name) {
+                        Some(
+                            Arg::Positional(Expr::Ident(w, _)) | Arg::Named(_, Expr::Ident(w, _)),
+                        ) => Some(w.clone()),
+                        Some(_) => {
+                            return Err(format!(
+                                "`for {}` reads module input `{name}` through a placeholder, so the caller must pass a wire for it",
+                                source.to_text()
+                            ));
+                        }
+                        None => None,
+                    }
+                } else if internal.contains(&name) {
+                    Some(format!("{prefix}{name}"))
+                } else {
+                    None
+                };
+                if let Some(r) = replacement {
+                    text = text.replace(&format!("{{{name}}}"), &format!("{{{r}}}"));
+                }
             }
-        }
+            // A placeholder of a record member's path (`{b.lo}`) reads the
+            // member of the record its base names: a record parameter's base
+            // is the record the caller passed, bound to a name of its own, and
+            // a record the module binds takes the prefix.
+            let mut members: Vec<String> =
+                polydat_grammar::comprehension::scan::placeholders_at_build(&text)
+                    .into_iter()
+                    .map(|p| text[p.span.start + 1..p.span.end - 1].trim().to_string())
+                    .filter(|body| body.contains('.') && !body.contains(['{', '}']))
+                    .collect();
+            members.sort();
+            members.dedup();
+            for body in members {
+                let Some((base, rest)) = body.split_once('.') else {
+                    continue;
+                };
+                let replacement = if module_inputs.iter().any(|i| i == base) {
+                    match arg_map.get(base) {
+                        Some(
+                            Arg::Positional(Expr::Ident(w, _)) | Arg::Named(_, Expr::Ident(w, _)),
+                        ) => Some(w.clone()),
+                        _ => None,
+                    }
+                } else if internal.iter().any(|i| i == base) {
+                    Some(format!("{prefix}{base}"))
+                } else {
+                    None
+                };
+                if let Some(r) = replacement {
+                    text = text.replace(&format!("{{{body}}}"), &format!("{{{r}.{rest}}}"));
+                }
+            }
+            Ok(text)
+        };
         // A producer the module bound takes the prefix, in the kind and
         // at the head of the text.
         let renamed = |n: &str| {
@@ -1685,12 +1727,31 @@ impl Compiler {
             // Renaming the base is the whole rewrite: the text follows
             // from it, so the base and the text cannot disagree.
             ForSourceKind::Producer(n) => Ok(ForSource::producer(renamed(n), source.span)),
-            ForSourceKind::Derived { base, modifiers } => Ok(ForSource::derived(
-                renamed(base),
-                modifiers.clone(),
-                source.span,
-            )),
+            // A derivation's `where`s read the module's names as an inline
+            // comprehension's do, and its producer's elements as its own.
+            ForSourceKind::Derived { base, modifiers } => {
+                use polydat_grammar::comprehension::spec::Modifier;
+                let base = renamed(base);
+                let elements = self
+                    .producers_seen
+                    .iter()
+                    .rev()
+                    .find(|p| p.name == base)
+                    .map(|p| p.comprehension.coordinate_names())
+                    .unwrap_or_default();
+                let modifiers = modifiers
+                    .iter()
+                    .map(|m| match m {
+                        Modifier::Where(predicate) => {
+                            rename(predicate.clone(), &elements).map(Modifier::Where)
+                        }
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(ForSource::derived(base, modifiers, source.span))
+            }
             ForSourceKind::Comprehension(_) => {
+                let text = rename(source.to_text(), &[])?;
                 let rewritten = super::parser::for_source_from_text(&text, source.span, true)?;
                 let ForSourceKind::Comprehension(c) = &rewritten.kind else {
                     return Ok(rewritten);

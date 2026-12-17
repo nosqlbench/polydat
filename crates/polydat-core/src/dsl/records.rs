@@ -593,6 +593,21 @@ impl Compiler {
         self.records.get(name)
     }
 
+    /// The wire and type of the member of one value whose flattened name
+    /// is `name` (`m_0_b__lo` for the member `lo` of the record `m_0_b`,
+    /// `d__inner__a` for a nested one), when a record of this scope has
+    /// it: how a comprehension reads the member of a record that has no
+    /// node of its own per member, as a module's record parameter has
+    /// none (type_system.md §8).
+    pub(super) fn record_member_leaf(&self, name: &str) -> Option<(WireRef, PortType)> {
+        let (base, member) = name.rsplit_once("__")?;
+        let record = self.records.get(base)?;
+        match (record.ty.member(member)?, record.member(member)?) {
+            (Shape::Value(ty), MemberValue::Wire(wire)) => Some((wire.clone(), *ty)),
+            _ => None,
+        }
+    }
+
     /// The record type `expr` has, when it is a record expression
     /// (type_system.md §8): a record binding, a member that is a record,
     /// a call of a node or module whose answer is one, or an `if` over

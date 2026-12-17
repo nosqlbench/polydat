@@ -4,7 +4,9 @@
 //! A comprehension's `where` predicate, parsed to a tree.
 //!
 //! A predicate is a Polydat boolean expression over the tuple's
-//! elements, each written `{name}` (comprehension_forms.md §10.9.1). It
+//! elements, each written `{name}`, or `{rec.n}` for a record member,
+//! which reads the wire its levels flatten to, `rec__n`
+//! (comprehension_forms.md §10.9.1). It
 //! parses with the language's one precedence table,
 //! [`crate::parser::binding_power`]: unary `!` and `-` bind tighter
 //! than every binary operator, arithmetic binds tighter than
@@ -56,7 +58,9 @@ pub enum PredicateKind {
     /// `a in [v1, v2, …]`: true when `a` equals any item.
     In(Box<Predicate>, Vec<Predicate>),
     /// `{name}`: the value the tuple, or the scope it was drawn in,
-    /// binds to `name`.
+    /// binds to `name`. A record member's path, `{rec.n}`, is the
+    /// element of the wire its levels flatten to, `rec__n`; the node's
+    /// text writes the path as written.
     Element(String),
     /// A literal value.
     Literal(PredicateLiteral),
@@ -149,7 +153,8 @@ pub fn parse_predicate(text: &str) -> Result<Predicate, String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PredicateReads {
     /// Every `{name}` element: a name the tuple binds, or one the scope
-    /// the predicate is evaluated in supplies.
+    /// the predicate is evaluated in supplies; a record member's
+    /// `{rec.n}` as the wire it reads, `rec__n`.
     pub elements: BTreeSet<String>,
     /// Every bare word the predicate reads as a name. A predicate reads
     /// a scope only through `{name}`, so no scope supplies one.
@@ -168,6 +173,28 @@ pub fn predicate_reads(text: &str) -> PredicateReads {
         Err(_) => expression_reads(text, &mut reads),
     }
     reads
+}
+
+/// The record members `text` reads through an element placeholder
+/// (`{rec.n}`, `{deep.inner.a}`), in order, each once: each reads the
+/// wire its levels flatten to ([`PredicateKind::Element`]), which a
+/// build refuses, naming the record's members, when the scope has none.
+/// A placeholder inside a quoted string is no element, and none of them.
+pub fn predicate_projections(text: &str) -> Vec<crate::refs::ProjectionRef> {
+    let mut out: Vec<crate::refs::ProjectionRef> = Vec::new();
+    for token in tokenize(text).unwrap_or_default() {
+        if let Tok::Element(body) = token.tok
+            && let Some((base, path)) = body.split_once('.')
+            && !out.iter().any(|p| p.base == base && p.path == path)
+        {
+            out.push(crate::refs::ProjectionRef {
+                base: base.to_string(),
+                path: path.to_string(),
+                span: crate::lexer::Span::new(1, 1),
+            });
+        }
+    }
+    out
 }
 
 fn collect_reads(node: &Predicate, text: &str, reads: &mut PredicateReads) {
@@ -196,25 +223,28 @@ fn collect_reads(node: &Predicate, text: &str, reads: &mut PredicateReads) {
     }
 }
 
-/// An opaque expression's reads. The runtime interpolates every
-/// `{name}` in its text, inside a quoted string too, before it
-/// evaluates the rest as an expression; each of those is an element,
-/// and each name the rest references is a bare word.
+/// An opaque expression's reads. The runtime binds every element
+/// placeholder of its text (`{name}`, `{rec.n}`), and interpolates every
+/// other `{name}`, inside a quoted string too, before it evaluates the
+/// rest as an expression; each of those is an element, a member's path
+/// the wire it flattens to ([`PredicateKind::Element`]), and each name
+/// the rest references is a bare word.
 fn expression_reads(text: &str, reads: &mut PredicateReads) {
-    let mut interpolated = BTreeSet::new();
-    crate::refs::collect_string_interpolation_refs(text, &mut interpolated);
     let mut plain = String::with_capacity(text.len());
     let mut at = 0;
     if let Ok(tokens) = tokenize(text) {
         for token in tokens {
-            if let Tok::Element(_) = token.tok {
+            if let Tok::Element(body) = token.tok {
                 plain.push_str(&text[at..token.span.start]);
                 plain.push('0');
                 at = token.span.end;
+                reads.elements.insert(element_name(&body));
             }
         }
     }
     plain.push_str(&text[at..]);
+    let mut interpolated = BTreeSet::new();
+    crate::refs::collect_string_interpolation_refs(&plain, &mut interpolated);
     reads.bare.extend(
         crate::refs::referenced_names(&plain)
             .into_iter()
@@ -254,6 +284,28 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Whether the body of a placeholder is an element's name: an
+/// identifier, or a record member's path of identifiers (`rec.n`,
+/// `deep.inner.a`).
+fn is_element_path(body: &str) -> bool {
+    body.split('.').all(|level| {
+        let mut chars = level.chars();
+        chars.next().is_some_and(is_ident_start) && chars.all(is_ident_char)
+    })
+}
+
+/// The name an element written `{body}` reads: the body itself, or for a
+/// record member's path the wire its levels flatten to (`rec.n` reads
+/// `rec__n`), as the bare path does in an expression and a placeholder of
+/// it does in a source.
+fn element_name(body: &str) -> String {
+    if body.contains('.') {
+        body.replace('.', "__")
+    } else {
+        body.to_string()
+    }
+}
+
 fn tokenize(text: &str) -> Result<Vec<Token>, String> {
     const OPERATORS: [(&str, Option<BinOpKind>); 22] = [
         ("||", Some(BinOpKind::Or)),
@@ -291,11 +343,12 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
         if c == '{' {
             let rest = &text[i + 1..];
             let name_len = rest
-                .find(|ch: char| !is_ident_char(ch))
+                .find(|ch: char| !is_ident_char(ch) && ch != '.')
                 .unwrap_or(rest.len());
-            if name_len > 0 && rest[name_len..].starts_with('}') {
+            let body = &rest[..name_len];
+            if is_element_path(body) && rest[name_len..].starts_with('}') {
                 tokens.push(Token {
-                    tok: Tok::Element(rest[..name_len].to_string()),
+                    tok: Tok::Element(body.to_string()),
                     span: start..i + name_len + 2,
                 });
                 i += name_len + 2;
@@ -541,7 +594,7 @@ impl Parser {
                     span: span.start..close.span.end,
                 });
             }
-            Tok::Element(name) => PredicateKind::Element(name),
+            Tok::Element(body) => PredicateKind::Element(element_name(&body)),
             Tok::Int(n) => PredicateKind::Literal(PredicateLiteral::Int(n)),
             Tok::Float(f) => PredicateKind::Literal(PredicateLiteral::Float(f)),
             Tok::Str(s) => PredicateKind::Literal(PredicateLiteral::Str(s)),
@@ -725,6 +778,38 @@ mod tests {
             }
         }
         walk(&parse_predicate(text).unwrap(), text)
+    }
+
+    /// A record member's placeholder is the element of the wire its
+    /// levels flatten to, as an operand and inside an expression, and
+    /// is read as that wire; one inside a string is no element; a
+    /// placeholder whose levels are no identifiers is no element.
+    #[test]
+    fn a_members_placeholder_is_the_element_of_its_wire() {
+        assert_eq!(shape("{x} > {b.lo}"), "({x} > {b__lo})");
+        assert_eq!(shape("{x} > {deep.inner.a}"), "({x} > {deep__inner__a})");
+        let elements = |text: &str| {
+            let reads = predicate_reads(text);
+            assert!(reads.bare.is_empty(), "{text}: {:?}", reads.bare);
+            reads.elements.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(elements("{x} > {b.lo}"), ["b__lo", "x"]);
+        assert_eq!(elements("to_f64({x}) > to_f64({b.lo})"), ["b__lo", "x"]);
+        assert_eq!(elements("{x} * {b.hi} > 1.0"), ["b__hi", "x"]);
+        assert_eq!(elements("{x} in [{b.lo}, 2]"), ["b__lo", "x"]);
+        assert_eq!(predicate_reads("{x}.{y} > 1").elements.len(), 2);
+        assert!(parse_predicate("{x} > {b.}").is_err());
+        let projections = |text: &str| {
+            predicate_projections(text)
+                .iter()
+                .map(|p| p.dotted())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            projections("{b.lo} < {x} && f({deep.inner.a}, {b.lo})"),
+            ["b.lo", "deep.inner.a"]
+        );
+        assert!(projections("{x} == \"{b.lo}\"").is_empty());
     }
 
     /// Unary `!` binds tighter than `&&`, which binds tighter than

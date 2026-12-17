@@ -4697,7 +4697,16 @@ same way (`predicate::CompiledPredicate`), per tuple:
   refuses a predicate that reads a name that scope has when it compiles
   (`ValidationError::PredicateContextRequired`, §9.5.2). A name bound
   nowhere is refused at compile (§5 V3); an element bound to None, and
-  a name of the scope that holds None, read None.
+  a name of the scope that holds None, read None. A record member's
+  path, `{rec.n}` or `{deep.inner.a}`, reads the wire its levels
+  flatten to (`rec__n`), as the bare path does in a binding and the
+  placeholder does in a source (§3.1.5): as an operand, inside an
+  expression, over a record of the scope, a module's record parameter
+  and the record of the scope around a `for` body, where the member
+  reaches the body by its dotted name. A member the record lacks, or a
+  base that is no record, is refused at compile, naming the record's
+  members or what the base is; a tile's projection, whose predicate
+  sees only its elements, refuses it as it refuses any outer name.
 - **Literals.** Integers, floats, `true`, `false`, and quoted strings,
   `"us-east"` or `'us-east'`. A bare word is a name, never a string,
   as everywhere in the language (§3.1.4). A predicate has no names

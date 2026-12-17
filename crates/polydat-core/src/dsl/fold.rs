@@ -619,9 +619,20 @@ impl Compiler {
             let dotted = n.replace("__", ".");
             (dotted != n && asm.input_type(&dotted).is_some()).then_some(dotted)
         };
-        let type_of = |asm: &PolydatAssembler, n: &str| {
-            let n = scope_name(asm, n)?;
-            asm.output_type(&n).or_else(|| asm.input_type(&n))
+        // A member of a record with no node per member, a module's record
+        // parameter (`m_0_b__lo`), is read from its member's wire.
+        let member_leaves: std::collections::HashMap<String, (WireRef, PortType)> =
+            crate::iteration::comprehension::outer_reads(comprehension.tree())
+                .into_iter()
+                .filter(|r| !r.bare && scope_name(asm, &r.name).is_none())
+                .filter_map(|r| {
+                    let leaf = self.record_member_leaf(&r.name)?;
+                    Some((r.name, leaf))
+                })
+                .collect();
+        let type_of = |asm: &PolydatAssembler, n: &str| match scope_name(asm, n) {
+            Some(n) => asm.output_type(&n).or_else(|| asm.input_type(&n)),
+            None => member_leaves.get(n).map(|(_, ty)| *ty),
         };
         let statement = format!("fold(for {}, …)", source.to_text());
         self.check_source_projections(&statement, span, comprehension.tree(), &|n| {
@@ -1111,6 +1122,10 @@ impl Compiler {
                 wires.push(wire_of(self, &wire));
                 wire_types.push(ty);
                 reads.push((read.name, ty));
+            } else if let Some((wire, ty)) = member_leaves.get(&read.name) {
+                wires.push(wire.clone());
+                wire_types.push(*ty);
+                reads.push((read.name, *ty));
             }
         }
         // A composed name (`{t_{n}}`) is known only once its leaves are

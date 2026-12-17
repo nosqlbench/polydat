@@ -1395,8 +1395,8 @@ impl TileLowering {
     }
 
     /// A filter predicate may name the comprehension's own elements;
-    /// a `{name}` for a wire outside it has no value at render time, so
-    /// it is refused. A name nothing has is refused before this, by
+    /// a `{name}` for a wire outside it, a record member's `{rec.n}`
+    /// among them, has no value at render time, so it is refused. A name nothing has is refused before this, by
     /// [`Self::check_names`].
     fn check_predicates(
         &self,
@@ -1412,7 +1412,12 @@ impl TileLowering {
                     self.shown, composed.text
                 ));
             }
-            for name in placeholder_names(&pred) {
+            // A record member's path (`{rec.n}`) is never an element.
+            let members = polydat_grammar::comprehension::predicate::predicate_projections(&pred)
+                .iter()
+                .map(|p| p.dotted())
+                .collect::<Vec<_>>();
+            for name in placeholder_names(&pred).into_iter().chain(members) {
                 if !elements.contains(&name) {
                     return Err(format!(
                         "{}: projection `for {text}`: predicate placeholder `{{{name}}}` names a wire outside the comprehension; \

@@ -435,7 +435,10 @@ const CONST_SOURCE: usize = 25;
 /// `||`, a comparison against a wire of the enclosing scope, and a bare
 /// operand, an element or that wire alone or negated, read for its truth
 /// by the language's one rule (polydat_grammar.md §7.2) whatever its
-/// kind: a word, a number, a token typed `dyn`, a partition.
+/// kind: a word, a number, a token typed `dyn`, a partition; and a
+/// comparison against a member of a record of the enclosing scope
+/// through the placeholder of its path, `{fzrec.n}`, beside the same
+/// comparison written with the member's wire, `{fzrec__n}`.
 const PREDICATES: &[&str] = &[
     "none",
     "cmp",
@@ -443,6 +446,7 @@ const PREDICATES: &[&str] = &[
     "||",
     "against an outer wire",
     "a bare operand",
+    "against an outer record's member, as its path and as its wire",
 ];
 
 /// How the trailing modifiers chain. `w` is a `where` and `o` an
@@ -683,6 +687,73 @@ const REFUSALS: &[(&str, &str)] = &[
     (
         "fzq := fold(for fzi in 0..{fznosuch}, u64_add(_, _), 0)",
         "V3: `fznosuch` read by clause 'fzi' in `0..{fznosuch}` is bound neither",
+    ),
+    // A predicate expression the build cannot build over its operands'
+    // types is refused when the comprehension is built
+    // (comprehension_forms.md §10.7.0): an unknown function, a type
+    // error, and a division by a written `0`; and a predicate that is
+    // no expression. Each in a `for` statement, a producer a `fold`
+    // reads and a `fold`'s source.
+    (
+        "for fzr in 1..9 where nosuch({fzr}) > 1 {\n    fzq := hash(fzr)\n}",
+        "predicate `nosuch({fzr}) > 1`: unknown function: 'nosuch' in 'nosuch({fzr})'",
+    ),
+    (
+        "fzbad := for fzr in 1..9 where nosuch({fzr}) > 1\nfzq := fold(fzbad, u64_add(_, _), 0)",
+        "predicate `nosuch({fzr}) > 1`: unknown function: 'nosuch' in 'nosuch({fzr})'",
+    ),
+    (
+        "fzq := fold(for fzi in 0..3 where nosuch({fzi}) > 1, u64_add(_, _), 0)",
+        "predicate `nosuch({fzi}) > 1`: unknown function: 'nosuch' in 'nosuch({fzi})'",
+    ),
+    (
+        "for fzr in 1..9 where {fzr} + -1 > 0 {\n    fzq := hash(fzr)\n}",
+        "`({fzr} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "fzbad := for fzr in 1..9 where {fzr} + -1 > 0\nfzq := fold(fzbad, u64_add(_, _), 0)",
+        "`({fzr} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "fzq := fold(for fzi in 0..3 where {fzi} + -1 > 0, u64_add(_, _), 0)",
+        "`({fzi} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        "for fzr in 1..9 where {fzr} / 0 > 1 {\n    fzq := hash(fzr)\n}",
+        "predicate `{fzr} / 0 > 1`: '{fzr} / 0' is refused",
+    ),
+    (
+        "fzbad := for fzr in 1..9 where {fzr} / 0 > 1\nfzq := fold(fzbad, u64_add(_, _), 0)",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        "fzq := fold(for fzi in 0..3 where {fzi} / 0 > 1, u64_add(_, _), 0)",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        "for fzr in 1..9 where {fzr} ++ 1 {\n    fzq := hash(fzr)\n}",
+        "the predicate `{fzr} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    (
+        "fzbad := for fzr in 1..9 where {fzr} ++ 1",
+        "the predicate `{fzr} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    (
+        "fzq := fold(for fzi in 0..3 where {fzi} ++ 1, u64_add(_, _), 0)",
+        "the predicate `{fzi} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    // A record member's placeholder the record lacks, or whose base is
+    // no record, names what the record has and what the base is.
+    (
+        "fzdc := date_components(cycle)\nfzbad := for fzr in 1..9 where {fzr} > {fzdc.nope}\n\
+         fzq := fold(fzbad, u64_add(_, _), 0)",
+        "predicate placeholder `{fzdc.nope}`: `fzdc` has members `year`, `month`, `day`, \
+         `hour`, `minute`, `second`, `millis`, and no member `nope`",
+    ),
+    (
+        "fzone := cycle + 1\nfzq := fold(for fzi in 0..3 where {fzi} > {fzone.n}, u64_add(_, _), 0)",
+        "predicate placeholder `{fzone.n}`: `fzone` is neither a record nor a cursor in this \
+         scope, so it has no `n`",
     ),
     // A doubled `where` has no predicate.
     (
@@ -1387,6 +1458,33 @@ impl Gen {
         }
     }
 
+    /// A comparison against the member `n` of the record `fzrec` of the
+    /// enclosing scope (3), read through the placeholder of its path,
+    /// `{fzrec.n}`, inside a call too, and conjoined with the same
+    /// comparison written with the member's wire, `{fzrec__n}`, which
+    /// it reads (comprehension_forms.md §3.1.5): the two halves agree
+    /// on every tuple, so the predicate keeps what either alone keeps.
+    fn member_comparison(&mut self, elems: &[Elem]) -> String {
+        self.needs |= NEED_LISTS;
+        let numeric: Vec<&Elem> = elems
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::U64 | Kind::F64 | Kind::DynNum))
+            .collect();
+        let cmp = self.cmp();
+        let path = if self.rng.coin(50) {
+            "{fzrec.n}"
+        } else {
+            "to_f64({fzrec.n})"
+        };
+        match numeric.first() {
+            None => format!("{path} {cmp} 2 && {{fzrec__n}} {cmp} 2"),
+            Some(_) => {
+                let e = numeric[self.rng.range(numeric.len())];
+                format!("{{{0}}} {cmp} {path} && {{{0}}} {cmp} {{fzrec__n}}", e.name)
+            }
+        }
+    }
+
     /// `{name}` or `!{name}` over one of `elems`, of any kind, or over
     /// the wire `fzcap` of the enclosing scope where there is none: a
     /// value read for its truth alone.
@@ -1412,6 +1510,9 @@ impl Gen {
         }
         if shape == 5 {
             return self.bare_operand(elems);
+        }
+        if shape == 6 {
+            return self.member_comparison(elems);
         }
         let first = self.comparison(elems);
         match shape {

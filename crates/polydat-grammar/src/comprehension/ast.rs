@@ -243,6 +243,85 @@ impl Comprehension {
         out
     }
 
+    /// The record members this subtree's filter predicates read through
+    /// a placeholder of the member's path (`{rec.n}`,
+    /// [`predicate_projections`]), in tree order. Each reads the wire its
+    /// levels flatten to, which the scope the comprehension is evaluated
+    /// in supplies, as a source's projection does.
+    ///
+    /// [`predicate_projections`]: super::predicate::predicate_projections
+    pub fn predicate_projections(&self) -> Vec<crate::refs::ProjectionRef> {
+        let mut out = Vec::new();
+        self.walk_predicates(&mut |predicate| {
+            for p in super::predicate::predicate_projections(predicate) {
+                if !out
+                    .iter()
+                    .any(|q: &crate::refs::ProjectionRef| q.base == p.base && q.path == p.path)
+                {
+                    out.push(p);
+                }
+            }
+        });
+        out
+    }
+
+    /// The record members this subtree's sources read through a
+    /// placeholder of the member's path that is a whole operand, the
+    /// whole source (`{rec.xs}`) or inside its expression
+    /// (`vec_tail(xs, {rec.n})`), in tree order, each once. Each reads
+    /// the wire its levels flatten to ([`Source::names_read`]), which
+    /// the scope the comprehension is evaluated in supplies.
+    ///
+    /// [`Source::names_read`]: super::source::Source::names_read
+    pub fn source_placeholder_projections(&self) -> Vec<crate::refs::ProjectionRef> {
+        use super::source::{Source, whole_projection};
+        let mut out: Vec<crate::refs::ProjectionRef> = Vec::new();
+        let mut push = |p: crate::refs::ProjectionRef| {
+            if !out.iter().any(|q| q.base == p.base && q.path == p.path) {
+                out.push(p);
+            }
+        };
+        self.walk_sources(&mut |source| match source {
+            Source::WorkloadParamList { name, .. } => {
+                if let Some(p) = whole_projection(name) {
+                    push(p);
+                }
+            }
+            Source::Generator { expr, .. } if expr.contains('{') => {
+                for placeholder in super::scan::placeholders(expr) {
+                    let body = expr[placeholder.span.start + 1..placeholder.span.end - 1].trim();
+                    if placeholder.whole
+                        && let Some(p) = whole_projection(body)
+                    {
+                        push(p);
+                    }
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+
+    /// Visit every filter predicate in this comprehension subtree, outer
+    /// filters first.
+    fn walk_predicates(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Comprehension::Clause { .. } => {}
+            Comprehension::Cartesian { children }
+            | Comprehension::Zip { children, .. }
+            | Comprehension::Union { children } => {
+                for c in children {
+                    c.walk_predicates(visit);
+                }
+            }
+            Comprehension::Filter { child, predicate } => {
+                visit(predicate);
+                child.walk_predicates(visit);
+            }
+            Comprehension::Order { child, .. } => child.walk_predicates(visit),
+        }
+    }
+
     /// Visit every leaf [`Source`] in this comprehension subtree.
     fn walk_sources(&self, visit: &mut impl FnMut(&super::source::Source)) {
         match self {

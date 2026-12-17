@@ -71,8 +71,10 @@
 //!   the closure tier and native agree by the sweep, and pure native,
 //!   which carries no `None`, must refuse the read and render nothing.
 //! - **A refusal.** When the program renders, the combination's
-//!   refused hole replaces the planned one, and every engine must then
-//!   refuse the program with the message the hole earns.
+//!   refused hole replaces the planned one, or its refused tile (a
+//!   `@for` whose predicate the build cannot build, at the top of the
+//!   tile and nested) follows the program, and every engine must then
+//!   refuse the program with the message the hole or the tile earns.
 //! - **The tuples of a `for`** (polytile.md §5.4). When the program
 //!   renders and holds a projection, the combination's comprehension
 //!   is projected by a tile and traversed by a `for` statement, each
@@ -298,42 +300,108 @@ const COMPREHENSIONS: &[(&str, &str)] = &[
 /// a value position, or inside a string. Under another encoding the
 /// two JSON layouts are the free one.
 const LAYOUTS: &[&str] = &["free text", "json value position", "inside a json string"];
-/// Holes the compiler refuses, each with a part of the message it must
-/// be refused with: a declared type (`true`) or an expression that
-/// replaces the planned one.
-const REFUSALS: &[(bool, &str, &str)] = &[
+/// What a refusal of [`REFUSALS`] changes in a program that renders
+/// without it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Refused {
+    /// Every hole's declared type.
+    Type,
+    /// Every hole's expression, which replaces the planned one.
+    Expr,
+    /// A tile statement appended to the program, whose `@for` holds the
+    /// refused predicate.
+    Tile,
+}
+
+/// What the compiler refuses, each with a part of the message it must
+/// be refused with: a hole's declared type, a hole's expression, or a
+/// tile whose `@for` predicate the build cannot build.
+const REFUSALS: &[(Refused, &str, &str)] = &[
     (
-        true,
+        Refused::Type,
         "String",
         "`String` is no longer a type keyword; write `str`",
     ),
     (
-        true,
+        Refused::Type,
         "Str",
         "`Str` is no longer a type keyword; write `str`",
     ),
     (
-        true,
+        Refused::Type,
         "Json",
         "`Json` is no longer a type keyword; write `json`",
     ),
     (
-        true,
+        Refused::Type,
         "Ext",
         "`Ext` is no longer a type keyword; write `ext`",
     ),
-    (true, "bogus", "unknown type 'bogus'"),
-    (false, "nowhere", "unknown wire"),
-    (false, "nofn(cycle)", "unknown function"),
+    (Refused::Type, "bogus", "unknown type 'bogus'"),
+    (Refused::Expr, "nowhere", "unknown wire"),
+    (Refused::Expr, "nofn(cycle)", "unknown function"),
     // A record where a hole wants one value, and a hole outside a
     // function position.
-    (false, "rec", "`rec` is a record"),
+    (Refused::Expr, "rec", "`rec` is a record"),
     (
-        false,
+        Refused::Expr,
         "f64_add(1.0, _)",
         "has a hole `_`, so it is a function, and only a function-typed module parameter takes one",
     ),
-    (false, "rec.nope", "and no member `nope`"),
+    (Refused::Expr, "rec.nope", "and no member `nope`"),
+    // A `@for` predicate the build cannot build over its elements'
+    // types, refused when the tile is built (comprehension_forms.md
+    // §10.7.0): an unknown function, a type error and a division by a
+    // written `0`; and a predicate that is no expression; at the top of
+    // a tile and nested in another projection.
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzi in 0..3 where nosuch({fzi}) > 1 {${fzi}}]\"\n",
+        "predicate `nosuch({fzi}) > 1`: unknown function: 'nosuch' in 'nosuch({fzi})'",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzi in 0..3 where {fzi} + -1 > 0 {${fzi}}]\"\n",
+        "`({fzi} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzi in 0..3 where {fzi} / 0 > 1 {${fzi}}]\"\n",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzi in 0..3 where {fzi} ++ 1 {${fzi}}]\"\n",
+        "the predicate `{fzi} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzj in 1..3 {@for fzi in 0..{fzj} where nosuch({fzi}) > 1 {${fzi}}}]\"\n",
+        "predicate `nosuch({fzi}) > 1`: unknown function: 'nosuch' in 'nosuch({fzi})'",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzj in 1..3 {@for fzi in 0..{fzj} where {fzi} + -1 > 0 {${fzi}}}]\"\n",
+        "`({fzi} + (-1))` is over a u64 and an i64, and no integer type holds every value of both",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzj in 1..3 {@for fzi in 0..{fzj} where {fzi} / 0 > 1 {${fzi}}}]\"\n",
+        "u64_div by the constant 0 has no answer for any input: a quotient by zero does not exist",
+    ),
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzj in 1..3 {@for fzi in 0..{fzj} where {fzi} ++ 1 {${fzi}}}]\"\n",
+        "the predicate `{fzi} ++ 1` is no expression: expected expression, got `+`",
+    ),
+    // A member's placeholder in a `@for` predicate: a projection's
+    // predicate sees only its elements.
+    (
+        Refused::Tile,
+        "tile fz_rt := \"[@for fzi in 0..3 where {fzi} > {rec.day} {${fzi}}]\"\n",
+        "predicate placeholder `{rec.day}` names a wire outside the comprehension; a \
+         projection's predicate sees only its elements",
+    ),
 ];
 /// The conditions a branch draws: a comparison, an extern with no value,
 /// and a wire of each kind [`PREAMBLE`] declares, empty or zero and
@@ -502,13 +570,23 @@ impl Gen {
         }
     }
 
-    /// A planned generator whose every hole is `REFUSALS[refusal - 1]`.
-    /// It draws nothing for the change, so the rest of the program is
-    /// the one [`Gen::planned`] makes.
+    /// A planned generator whose every hole is `REFUSALS[refusal - 1]`
+    /// where that refuses a hole. It draws nothing for the change, so the
+    /// rest of the program is the one [`Gen::planned`] makes.
     fn refusing(seed: u64, plan: TilePlan) -> Self {
         Gen {
-            refusing: plan.refusal > 0,
+            refusing: plan.refusal > 0 && REFUSALS[plan.refusal - 1].0 != Refused::Tile,
             ..Gen::planned(seed, plan)
+        }
+    }
+
+    /// The program of [`Gen::refusing`], with the tile statement of a
+    /// refusal that appends one after it.
+    fn refused_program(seed: u64, plan: TilePlan) -> String {
+        let (program, _) = Gen::refusing(seed, plan).program();
+        match REFUSALS[plan.refusal - 1] {
+            (Refused::Tile, tile, _) => format!("{program}{tile}"),
+            _ => program,
         }
     }
 
@@ -571,10 +649,12 @@ impl Gen {
         };
         let (expr, ty) = match self.plan {
             Some(p) if self.refusing => match REFUSALS[p.refusal - 1] {
-                (true, keyword, _) => (expr, Some(keyword)),
+                (Refused::Type, keyword, _) => (expr, Some(keyword)),
                 // Bare, so that no declared type is judged before
                 // the expression is.
-                (false, refused, _) => (refused, None),
+                (Refused::Expr, refused, _) => (refused, None),
+                // A refused tile changes no hole ([`Gen::refusing`]).
+                (Refused::Tile, _, _) => (expr, ty),
             },
             _ => (expr, ty),
         };
@@ -2096,10 +2176,10 @@ fn check_planned(plan: TilePlan, seed: u64, sweep: bool) -> Checked {
             "unknown predicate name: refused by the tile, and by a `for` over the same text, under no pragma",
         );
     }
-    // The refused hole goes into a program that otherwise renders, so
-    // the refusal is the hole's.
+    // The refused hole, or the refused tile, goes into a program that
+    // otherwise renders, so the refusal is its own.
     if plan.refusal > 0 {
-        let (refused, _) = Gen::refusing(seed, plan).program();
+        let refused = Gen::refused_program(seed, plan);
         let needle = REFUSALS[plan.refusal - 1].2;
         checked
             .failures
@@ -2448,7 +2528,7 @@ fn tile_space(base: u64) -> super::common::superfuzz::Space {
         .names("layout", LAYOUTS)
         .names(
             "refusal",
-            std::iter::once("none").chain(REFUSALS.iter().map(|r| r.1)),
+            std::iter::once("none").chain(REFUSALS.iter().map(|r| r.1.trim_end())),
         )
         .exclude(move |p| match p.of(encoding, layout) {
             Some((e, l)) if l > 0 && ENCODINGS[e] != Some("json") => {

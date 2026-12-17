@@ -658,12 +658,23 @@ pub fn open_traversal(
     outer.sort();
     outer.dedup();
     for name in outer {
-        let value = if unset_input(parent, &name) {
+        // A record member's wire (`b__lo`) is the parent's output or
+        // input of the member's dotted name (`b.lo`), the name a scope
+        // reports a record's member by (type_system.md §8.5); it is
+        // captured under the name the comprehension reads.
+        let has = |n: &str| parent.output_type(n).is_some() || parent.input_value(n).is_some();
+        let wire = if !has(&name) && name.contains("__") && !name.starts_with("__") {
+            let dotted = name.replace("__", ".");
+            if has(&dotted) { dotted } else { name.clone() }
+        } else {
+            name.clone()
+        };
+        let value = if unset_input(parent, &wire) {
             Value::None
-        } else if let Some(ty) = parent.output_type(&name) {
-            number_held(parent.pull(&name), ty)
-        } else if let Some(value) = parent.input_value(&name) {
-            match parent.input_port_type(&name) {
+        } else if let Some(ty) = parent.output_type(&wire) {
+            number_held(parent.pull(&wire), ty)
+        } else if let Some(value) = parent.input_value(&wire) {
+            match parent.input_port_type(&wire) {
                 Some(ty) => number_held(value, ty),
                 None => value,
             }

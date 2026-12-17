@@ -1309,21 +1309,39 @@ fn tile_references(pieces: &[super::ast::TilePiece], out: &mut BTreeSet<String>)
 /// The names a comprehension written in a body reads and does not bind,
 /// which the body's scope supplies when the comprehension is evaluated
 /// there: a nested `for` statement's, a tile projection's, and a
-/// producer's or a `fold`'s source. A projection among them is cascaded
-/// by its wire ([`outer_projections`]), not by this name.
+/// producer's or a `fold`'s source, and a derivation's `where`s. A
+/// projection among them is cascaded by its wire
+/// ([`outer_projections`]), not by this name.
 fn source_reads(source: &ForSource, out: &mut BTreeSet<String>) {
-    if let ForSourceKind::Comprehension(c) = &source.kind {
-        let wires: BTreeSet<String> = c
-            .source_projections()
-            .iter()
-            .map(ProjectionRef::wire)
-            .collect();
-        out.extend(
-            crate::iteration::comprehension::outer_reads(c)
-                .into_iter()
-                .filter(|r| !r.bare && !wires.contains(&r.name))
-                .map(|r| r.name),
-        );
+    match &source.kind {
+        ForSourceKind::Comprehension(c) => {
+            let wires: BTreeSet<String> = c
+                .source_projections()
+                .iter()
+                .map(ProjectionRef::wire)
+                .collect();
+            out.extend(
+                crate::iteration::comprehension::outer_reads(c)
+                    .into_iter()
+                    .filter(|r| !r.bare && !wires.contains(&r.name))
+                    .map(|r| r.name),
+            );
+        }
+        // A derivation's `where`s read the names their elements are,
+        // which its producer's tuples bind, and any other name of the
+        // scope it is evaluated in; each is read here, and a tuple's own
+        // element is read from the tuple first.
+        ForSourceKind::Derived { modifiers, .. } => {
+            for modifier in modifiers {
+                if let polydat_grammar::comprehension::spec::Modifier::Where(predicate) = modifier {
+                    out.extend(
+                        polydat_grammar::comprehension::predicate::predicate_reads(predicate)
+                            .elements,
+                    );
+                }
+            }
+        }
+        ForSourceKind::Producer(_) => {}
     }
 }
 
