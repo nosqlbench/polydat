@@ -291,25 +291,26 @@ impl Tree<'_> {
 }
 
 /// Replay `steps` on `k`: every write, and, when `check`, every
-/// expectation, which `skip_none` leaves out where it expects `none`
-/// (pure native code carries no `None`). Panics naming `what` at the
-/// first that does not hold.
-pub fn replay(k: &mut dyn Kernel, steps: &[Step], check: bool, skip_none: bool, what: &str) {
+/// expectation. With `pure_native`, the kernel is pure native's, which
+/// carries no `None`: an expected `none` is a read that fails naming
+/// the `None`, and every other expected value is answered (engines.md
+/// §3.3). Panics naming `what` at the first that does not hold.
+pub fn replay(k: &mut dyn Kernel, steps: &[Step], check: bool, pure_native: bool, what: &str) {
     let mut tree = Tree {
         scope: k,
         made: HashMap::new(),
     };
     for (i, step) in steps.iter().enumerate() {
         let at = format!("{what}: step {} ({step:?})", i + 1);
-        play(&mut tree, "scope", step, check, skip_none, &at);
+        play(&mut tree, "scope", step, check, pure_native, &at);
     }
 }
 
 /// Play one step on the kernel `on` of `tree`.
-fn play(tree: &mut Tree<'_>, on: &str, step: &Step, check: bool, skip_none: bool, at: &str) {
+fn play(tree: &mut Tree<'_>, on: &str, step: &Step, check: bool, pure_native: bool, at: &str) {
     {
         match step {
-            Step::On(name, inner) => play(tree, name, inner, check, skip_none, at),
+            Step::On(name, inner) => play(tree, name, inner, check, pure_native, at),
             Step::Fork(name, of) => {
                 let fork = tree.get_ref(of).fork();
                 tree.made.insert(name.clone(), fork);
@@ -351,13 +352,13 @@ fn play(tree: &mut Tree<'_>, on: &str, step: &Step, check: bool, skip_none: bool
                     .remove(name)
                     .unwrap_or_else(|| panic!("{at}: no kernel `{name}` to drop"));
             }
-            other => play_on(tree.get(on), other, check, skip_none, at),
+            other => play_on(tree.get(on), other, check, pure_native, at),
         }
     }
 }
 
 /// Play one step of a single kernel's on `k`.
-fn play_on(k: &mut dyn Kernel, step: &Step, check: bool, skip_none: bool, at: &str) {
+fn play_on(k: &mut dyn Kernel, step: &Step, check: bool, pure_native: bool, at: &str) {
     {
         match step {
             Step::Append(name, text) => {
@@ -396,26 +397,24 @@ fn play_on(k: &mut dyn Kernel, step: &Step, check: bool, skip_none: bool, at: &s
             Step::End(name) => k.end_stream(name).unwrap_or_else(|e| panic!("{at}: {e}")),
             Step::Reset => k.reset_inputs(),
             Step::Expect(name, want) => {
-                if !check || (skip_none && want == "none") {
+                if !check {
                     return;
                 }
-                if skip_none {
-                    // Pure native code carries no `None`: a read whose
-                    // cone holds one is refused, naming it, and is the
-                    // one answer that may differ (engines.md §3.3).
+                if pure_native && want == "none" {
+                    // Pure native code carries no `None`: the read of
+                    // one is refused, naming it, and is the one answer
+                    // that differs (engines.md §3.3).
                     let read =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull(name)));
-                    match read {
-                        Ok(v) => assert_eq!(&render(&v), want, "{at}"),
-                        Err(payload) => {
-                            let message = payload
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            assert!(message.contains("None"), "{at}: {message}");
-                        }
-                    }
+                    let Err(payload) = read else {
+                        panic!("{at}: pure native answered {read:?} where the others answer none");
+                    };
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    assert!(message.contains("None"), "{at}: {message}");
                     return;
                 }
                 let got = render(&k.pull(name));

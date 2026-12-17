@@ -146,10 +146,17 @@ engine ([engines.md](engines.md) §3.1), so a constant is `None` exactly
 when `eval` answers `None` for it, whatever the node's compiled form
 would write, and keeps it: a kernel the program creates starts with
 that `None` in its mask, and a later build of the same source takes it
-from the source's fold record. Pure native keeps no `None`: a node's
-`None` there fails by name, as a read of an unset extern does below,
-and a constant that is `None` refuses the program when it is built,
-naming the node, where a step a run runs or the host could read it.
+from the source's fold record. Pure native keeps no `None` mask: a
+node's `None` that only `has_value` and `default_or` read (through any
+copies, a record's or a module's member among them) is answered as on
+every other engine, from a presence slot the node's step writes beside
+its value; a `None` no step and no host reads is observed by nothing;
+a host's read of a listed output that copies one fails naming the
+output, and no other read does; and a `None` any other step reads fails
+the run by name, as a read of an unset extern does below
+([engines.md](engines.md) §3.3, "Pure native and a node's `None`"). A
+constant that is `None` refuses the program when it is built, naming
+the node, where a step a run runs or the host could read it.
 
 A kernel a program creates (`create_kernel`) starts with the program's
 `None`s: an extern with a default holds it and is not `None`, and one
@@ -486,6 +493,14 @@ inner const evaluates to None.
   refuses a pull whose output depends on an unset extern
   (`Externs::unset_read` and the per-output input lists;
   [engines.md](engines.md) §3.3).
+- Pure native answers `has_value` and `default_or` over a node's
+  `None` from the presence slot the node's step writes
+  (`PureNoneReach` and `presence_step` in `compile/assembly.rs`,
+  `presence_slot_call` and `checked_copy` in `compile/jit/codegen.rs`).
+  Over a value nothing in the program can make `None`, `has_value` is
+  the constant `true` and `default_or` a copy, as before: a `None` there
+  could only come from an unset extern, whose pull pure native refuses,
+  or a strict reader's step, which fails first.
 - `default_or` is the explicit None-aware fallback primitive for
   Rule 2. It declares its two arguments of one type
   (`#[polydat_node(same_type(value, fallback))]`), so the fallback's
@@ -516,7 +531,9 @@ inner const evaluates to None.
   consumes a value either propagates None or refuses to coerce it
   silently. This holds on the interpreter, the closure tier, and
   native; pure native admits no None, because it refuses a pull whose
-  output depends on an unset extern and serves every other pull.
+  output depends on an unset extern and serves every other pull, and
+  answers a node's None where `has_value` or `default_or` takes it and
+  fails it by name where anything else reads it.
 
 ## See also
 

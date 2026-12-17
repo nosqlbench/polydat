@@ -441,7 +441,11 @@ ok := any_of(for (s, c, k) in (p.stable, p.center, [6, 12, 24, 48, 120]),
              map: qualifies(_, _, _, step_s: step_s, round: round))
 ```
 
-`tests/windowed_rule.rs` runs both on every engine.
+`tests/windowed_rule.rs` runs both on every engine, pure native among
+them, for windows that settle, windows that settle nowhere and windows
+too short for a profile: there `has_value` reads the presence the
+profile's step writes ([engines.md](engines.md) §3.3, "Pure native and
+a node's `None`").
 
 The node is a pure function of the window the host owns, as `stability`
 is: no answer depends on an earlier evaluation, and every member comes
@@ -494,8 +498,13 @@ settled := profile.settled_scale > 0
 
 Its `settled_*` members may be `None` while the rest have values, which
 no compiled slot can say, so the node runs over typed values on every
-engine that keeps a `None` (`NotNative::AnswersNone`), and pure native
-fails by its name when no scale settles.
+engine that keeps a `None` (`NotNative::AnswersNone`). Pure native runs
+its members kit: `has_value(profile.settled_scale)` and a
+`default_or` of a settled member answer there as everywhere, a member
+no one reads fails nothing, and a read of a settled member that is
+`None` by a host, or by a step that would propagate it, fails naming
+the member ([engines.md](engines.md) §3.3, "Pure native and a node's
+`None`").
 ### Reducers
 
 The standard library's reductions over a comprehension are polydat
@@ -1135,8 +1144,10 @@ literal is refused when the crate compiles.
 `output_names(...)` naming each element, where a member `Option<T>` over
 a one-slot carrier is `None` on its own output alone (a node with one
 declares `may_answer_none`, and its kit says no `None`, so every engine
-that keeps one evaluates it over typed values and pure native fails by
-its name where a member is `None`); `Value` (polymorphic);
+that keeps one evaluates it over typed values, and pure native runs its
+members kit, answering a `None` member where `has_value` or
+`default_or` reads it and failing by the member's name where anything
+else does); `Value` (polymorphic);
 `DynamicOutputs<T>` (one output port per element, the count fixed at
 construction from the node's one `Const<Vec<C>>` argument);
 `Result<T, E>` (a fallible body over const arguments

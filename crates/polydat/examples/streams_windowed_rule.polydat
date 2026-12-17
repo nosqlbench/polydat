@@ -18,10 +18,26 @@
 // list folded at each read, and the sum of every rate appended, a fold
 // carried across appends.
 //
-// Twelve steady rates of 10: the window is 8 rates (150 events at 20
-// per step), and steady.
+// The verdict is the same on every engine, pure native among them. A
+// window that settles at no scale has no `settled_scale`, and one too
+// short for six buckets has no profile at all: both are `None`, which
+// `has_value` answers `false` for. Pure native keeps no `None`, and
+// answers it from the presence the profile's step writes beside its
+// members (docs/design/engines.md §3.3).
 //
-//: append rates [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+// Three rates of 10: the window is all three, too short for a profile,
+// and has not settled.
+//
+//: append rates [10.0, 10.0, 10.0]
+//: expect n = 3
+//: expect ok = false
+//: expect window_mean = 10.0
+//: expect total = 30.0
+//
+// Nine more: the window is 8 rates (150 events at 20 per step), and
+// steady.
+//
+//: append rates [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
 //: expect n = 8
 //: expect ok = true
 //: expect window_mean = 10.0

@@ -635,9 +635,10 @@ kit (`PolydatNode::compiled_slot_members`), that evaluation runs the
 kit over the step's slots and its own scratch entries when every input
 has a value, and the kit flags which outputs are `None`; a `Value` is
 decoded only for an input that is `None`, for a node that takes one.
-Pure
-native keeps no `None`: a kit's `None` there fails by name (§3.4), and a
-constant that folds to `None` is refused at build (§3.1).
+Pure native keeps no `None` mask: a node's `None` there is answered
+where a reader takes it and fails by name where any other reads it
+(below, "Pure native and a node's `None`"; §3.4), and a constant that
+folds to `None` is refused at build (§3.1).
 
 A host can clear an extern after the build, and a `None` then arrives on a
 boundary input of a cone or a segment already formed. The run does not run
@@ -679,6 +680,68 @@ with `t := hash(x)`, `a := hash(t)`, `b := u64_mul(t, mode)`, and
 `c := u64_add(b, 1)`, clearing `mode` leaves `a` served on every engine,
 while `b` and `c` are `None` on the interpreter, the closure tier, and
 native and refused on pure native.
+
+**Pure native and a node's `None`.** Pure native keeps no mask, so a
+node's `None` is answered where its build can place it, and fails only
+where it would be observed otherwise. The build traces each output port
+of a node that may answer `None` (`PureNoneReach` in
+`compile/assembly.rs`) through the steps that read it, a copy
+(`identity`, a `__port_`, a record's or a module's member) handing it on
+to what reads the copy:
+
+- **A presence reader.** Where every step that reads the port is
+  `has_value`, or `default_or` reading it as its value over one slot of
+  an immediate, the step writes the port's presence, `1` or `0`, into a
+  slot of its own after its value slots, and those readers read it:
+  `has_value` is the presence, and `default_or` a select of the value
+  or the fallback by it. A `None` there is the answer every other
+  engine gives, with no failure. The kit runs wrapped
+  (`jit::presence_slot_call`): a members kit (`compiled_slot_members`)
+  flags each port, a kit that may answer `None` says it for every
+  output, and a dedicated operation that leaves on its `None` (a
+  division) runs its node's `u64` form that says it, as a kit, in that
+  program alone.
+- **A host's read of a named output.** Where the port reaches a copy of
+  one word of an immediate that is an output the kernel lists, the copy
+  reads the presence beside the word (`jit::checked_copy`) and is a
+  fusion unit of its own: a pull of that output fails naming it,
+  ``` `p.settled_scale` is None: stability_profile's `settled_scale` answered None, and the pure native tier cannot carry a `None` to a host: … ```,
+  and a pull of anything else is served, as the other engines serve it
+  and as a pull of an output that does not read an unset extern is
+  served (below).
+- **Unread.** A port no step reads and no host reads by name (a member
+  of a profile bound inside a module and never read) is observed by
+  nothing: its `None` fails nothing, and its slots hold zero, or for a
+  pair the pair its scratch entry names.
+- **Strict.** A port any other step reads, or another named output
+  reads (a list member, an output the program's machinery reads by
+  name), fails the run where it is `None`, naming the node
+  (`` stability_profile answered None on the pure native tier, … `` for
+  every output at once) or the node and the member (`` stability_profile's
+  member `settled_scale` answered None on the pure native tier, … ``):
+  the tier has no `None` to hand on to a step that would propagate it.
+
+So `has_value(stability_profile(…).settled_scale)` answers `false` on
+pure native for a window that settles nowhere, or that has too few
+samples for a profile at all, as on the other three engines, and a
+profile whose members are read but whose settled members are not
+answers them all. A program none of whose nodes may answer `None` is
+built as before and pays nothing per cycle; a program whose `None`
+reaches only strict readers runs the same code as before. The wrapper
+costs a step what it adds: measured on the release build, issue #3's
+rule over a window that settles is 6,149 instructions per cycle on pure
+native against 6,051 with the kit that failed on a `None` (the members
+kit's flags, tested a word at a time, and its presence word), and
+`default_or(vec_at_i32(xs, cycle % 6), 0)` is 569, where native, which
+keeps a mask, is 1,100. The line
+between the build and the run is the data: what the build can see is
+`None` it refuses at build (a constant that folds to `None`, §3.1), and
+a `None` that depends on what a cycle reads is answered where a reader
+takes it and fails only where a strict reader or a host's read meets
+it, at run time, since only the run knows whether it comes. A body run
+as a fold's rounds keeps the tier's leaving at a step's `None`, from
+which the fold goes on over typed values (`library::fold`), and has no
+presence slots.
 
 **Pure native and an unset extern.** Pure native has no closures to fall
 back on, so where the other engines would propagate a `None` from an unset
@@ -1850,8 +1913,12 @@ inside an engine, not refusals:
   case. It cannot be decided at build, because whether an extern is ever
   set is decided by the host, not the program. The same limit applies to a
   `const` whose value is `None` after initialization, which pure native
-  refuses at initialization (`KernelError::Refused`). These two are the
-  only places a host can see which engine it chose.
+  refuses at initialization (`KernelError::Refused`), and to a node's
+  `None` that reaches a step that would propagate it, or a host's read
+  of the output that holds it, which fails there naming the node (§3.3,
+  "Pure native and a node's `None`"); a `None` that only `has_value`
+  and `default_or` read is answered as on every other engine. These
+  are the only places a host can see which engine it chose.
 - SIMD scalar-flow promotion is not selected by ordinary engine choice; it has
   its own explicit qualification and execution contract in
   [simd_isa_autopromotion.md](simd_isa_autopromotion.md).

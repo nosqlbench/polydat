@@ -661,6 +661,11 @@ pub struct SlotKitRef {
     pub kit: std::sync::Arc<crate::ast::CompiledSlotKit>,
     /// The name of the node whose kit it is.
     pub node: std::sync::Arc<str>,
+    /// Whether the step is a fusion unit of its own on the pure native
+    /// tier, fused with no step it reads or that reads it: a named
+    /// output's check of its presence ([`checked_copy`]), which only a
+    /// read of that output may run.
+    pub apart: bool,
 }
 
 impl SlotKitRef {
@@ -668,7 +673,262 @@ impl SlotKitRef {
         SlotKitRef {
             kit: std::sync::Arc::new(kit),
             node: node.into(),
+            apart: false,
         }
+    }
+}
+
+/// The most output ports a node's members kit has for the pure native
+/// tier to run it ([`presence_slot_call`]): its flags are a stack array
+/// of this length, so a run allocates nothing for them.
+const MEMBERS_MAX: usize = 64;
+
+/// The pointer of the empty pair a pure native step holds for a port
+/// whose answer is `None` and whose pair names no scratch entry of the
+/// step ([`PortWords`]): not null, and aligned for every element a pair
+/// names.
+const ABSENT_PAIR: u64 = 8;
+
+/// The kit a pure native step that knows which of its outputs are
+/// `None` runs ([`presence_slot_call`]).
+pub enum PresenceSource {
+    /// The kit of a node that may answer `None` on some outputs alone
+    /// ([`PolydatNode::compiled_slot_members`](crate::ast::PolydatNode::compiled_slot_members)),
+    /// which flags each output port.
+    Members(crate::ast::CompiledMembersKit),
+    /// A kit whose closure may answer `None` on every output at once
+    /// ([`SlotOp::MayAnswerNone`](crate::ast::SlotOp::MayAnswerNone)).
+    Whole(std::sync::Arc<crate::ast::CompiledSlotKit>),
+}
+
+/// What the pure native tier does with each output port of a step that
+/// may answer `None` ([`presence_slot_call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortReach {
+    /// No step reads the port and it is no named output a host reads:
+    /// its `None` is observed by nothing.
+    Unread,
+    /// Read by a step that does not take a `None`, or an output read by
+    /// name that is no checked copy ([`checked_copy`]): a `None` there
+    /// fails the run, naming the node, and the port where it is `None`
+    /// alone, since the tier keeps no `None` to hand on.
+    Strict,
+    /// Read only by `has_value`, by `default_or` as its value, and by a
+    /// listed output's checked copy ([`checked_copy`]): the step writes
+    /// the port's presence, `1` or `0`, into a slot of its own (the next
+    /// of the step's presence slots, in port order), which those readers
+    /// read in its place.
+    Presence,
+}
+
+/// Where an output port's words are in a step's output slots, and what
+/// they hold where its answer is `None` ([`presence_slot_call`]): the
+/// kit writes nothing for such a port, and the frame it writes into is
+/// not set, so the step sets them itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortWords {
+    /// `width` words of an immediate from `offset`: zero.
+    Immediate {
+        /// The port's first slot among the step's output slots.
+        offset: usize,
+        /// Its slots.
+        width: usize,
+    },
+    /// A pair at `offset`: the pair of the step's scratch entry `entry`
+    /// (counted from the kit's first), which still holds what it last
+    /// published, so the pair is the one the entry names (axiom S9); a
+    /// pair that names no entry is the empty pair. A copy of it copies
+    /// a value no step observes.
+    Pair {
+        /// The port's first slot among the step's output slots.
+        offset: usize,
+        /// The kit's scratch entry the pair names, if any.
+        entry: Option<usize>,
+    },
+}
+
+impl PortWords {
+    /// Set the port's words in `values` to what they hold for a `None`.
+    fn hold_absent(self, values: &mut [u64], scratch: &[crate::ast::ScratchBuf]) {
+        match self {
+            PortWords::Immediate { offset, width } => values[offset..offset + width].fill(0),
+            PortWords::Pair { offset, entry } => {
+                let (ptr, len) = entry
+                    .and_then(|e| scratch.get(e))
+                    .map_or((ABSENT_PAIR, 0), crate::ast::ScratchBuf::ptr_len);
+                values[offset] = ptr;
+                values[offset + 1] = len;
+            }
+        }
+    }
+}
+
+/// The pure native tier's step for a kit that may answer `None`: the
+/// kit, wrapped so a `None` is answered where a reader takes it and
+/// fails only where it is observed otherwise (engines.md §3.3).
+///
+/// `reach` is each output port's [`PortReach`] and `words` where its
+/// slots are ([`PortWords`]). The step's output slots are its ports'
+/// slots, `value_slots` of them, then one presence slot per
+/// [`PortReach::Presence`] port. A `None` on a strict port fails the
+/// run naming the node (every output at once, as a kit's `None` fails,
+/// `answered_none_message`) or the node and the port (one member
+/// alone); a `None` on a presence port writes its presence `0` and the
+/// run goes on, so `has_value` answers `false` and `default_or` its
+/// fallback, as on every other engine; a `None` no one reads is not
+/// observed. So `has_value(stability_profile(..).settled_scale)` answers
+/// on pure native for a window that settles nowhere, or that has too
+/// few samples for a profile at all.
+///
+/// `None` for a node of more output ports than `MEMBERS_MAX`, or a
+/// `reach` or `words` that is not one per port.
+pub fn presence_slot_call(
+    source: PresenceSource,
+    node: &str,
+    ports: &[&str],
+    value_slots: usize,
+    words: Vec<PortWords>,
+    reach: Vec<PortReach>,
+) -> Option<JitOp> {
+    let n = reach.len();
+    if n > MEMBERS_MAX || ports.len() != n || words.len() != n {
+        return None;
+    }
+    let name: std::sync::Arc<str> = node.into();
+    let ports: Vec<String> = ports.iter().map(|p| (*p).to_string()).collect();
+    let presence: Vec<usize> = (0..n)
+        .filter(|&k| reach[k] == PortReach::Presence)
+        .collect();
+    let any_strict = reach.contains(&PortReach::Strict);
+    let failing = std::sync::Arc::clone(&name);
+    let kit = match source {
+        PresenceSource::Members(members) => {
+            let op = members.op;
+            // The strict ports as bits, port `k` the bit `1 << k`.
+            let strict = (0..n)
+                .filter(|&k| reach[k] == PortReach::Strict)
+                .fold(0u64, |bits, k| bits | 1 << k);
+            // The flags' words: eight flags a word.
+            let used = n.div_ceil(8);
+            crate::ast::CompiledSlotKit::new(members.scratch, move |inputs, outputs, scratch| {
+                let (values, present) = outputs.split_at_mut(value_slots);
+                // The flags, one byte each, kept in words, so whether any
+                // is set is one test a word.
+                let mut flags = [0u64; MEMBERS_MAX / 8];
+                // SAFETY: `n <= MEMBERS_MAX` bytes of `flags`, each zero,
+                // which is `false`; the kit writes only `bool`s into them,
+                // and the borrow ends before `flags` is read as words.
+                let none =
+                    unsafe { std::slice::from_raw_parts_mut(flags.as_mut_ptr().cast::<bool>(), n) };
+                op(inputs, values, scratch, none);
+                if flags[..used].iter().any(|&w| w != 0) {
+                    members_none(&flags, n, strict, &failing, &ports, &words, values, scratch);
+                }
+                for (slot, &k) in present.iter_mut().zip(&presence) {
+                    *slot = u64::from(flags[k / 8].to_ne_bytes()[k % 8] == 0);
+                }
+            })
+        }
+        PresenceSource::Whole(whole) => {
+            let scratch = whole.scratch.clone();
+            crate::ast::CompiledSlotKit::new(scratch, move |inputs, outputs, scratch| {
+                let (values, present) = outputs.split_at_mut(value_slots);
+                let answered = whole.op.run(inputs, values, scratch);
+                if !answered {
+                    if any_strict {
+                        panic!("{}", answered_none_message(&failing));
+                    }
+                    for w in &words {
+                        w.hold_absent(values, scratch);
+                    }
+                }
+                present.fill(u64::from(answered));
+            })
+        }
+    };
+    Some(JitOp::SlotCall {
+        kit: SlotKitRef {
+            kit: std::sync::Arc::new(kit),
+            node: name,
+            apart: false,
+        },
+        scratch_base: 0,
+    })
+}
+
+/// A members kit's answer of `None` on some of its `n` ports, `flags`
+/// holding one byte per port, nonzero for a `None`, out of the run's
+/// way: a `None` on a port of `strict` (port `k` the bit `1 << k`)
+/// fails, naming `node` (every port at once) or `node` and the port;
+/// any other port's words take what they hold for a `None`
+/// ([`PortWords`]).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn members_none(
+    flags: &[u64],
+    n: usize,
+    strict: u64,
+    node: &str,
+    ports: &[String],
+    words: &[PortWords],
+    values: &mut [u64],
+    scratch: &[crate::ast::ScratchBuf],
+) {
+    let bits = (0..n)
+        .filter(|&k| flags[k / 8].to_ne_bytes()[k % 8] != 0)
+        .fold(0u64, |bits, k| bits | 1 << k);
+    if bits & strict != 0 {
+        if bits.count_ones() as usize == n {
+            panic!("{}", answered_none_message(node));
+        }
+        let k = (bits & strict).trailing_zeros() as usize;
+        panic!(
+            "{node}'s member `{}` answered None on the pure native tier, which cannot carry a \
+             `None` to a step that does not take one, or to a host: every step is native code \
+             and there is no closure to keep one. Read it through `has_value` or `default_or`, \
+             which this tier answers, or run this program on `native`, which answers None here \
+             as the interpreter does (docs/design/engines.md §3.3)",
+            ports[k]
+        );
+    }
+    for (k, w) in words.iter().enumerate() {
+        if bits >> k & 1 != 0 {
+            w.hold_absent(values, scratch);
+        }
+    }
+}
+
+/// The pure native tier's step for a named output that copies a port
+/// of a step that may answer `None` ([`presence_slot_call`]): a host
+/// reads the output by its name, and only that read sees its `None`, so
+/// the copy reads the port's presence beside its one word
+/// (`[presence, value]`) and fails naming `output`, `node` and `port`
+/// where it is `0`, and otherwise copies the word. It is a unit of its
+/// own ([`SlotKitRef::apart`]), so a read that does not read `output`
+/// never runs it, and such a read is served whatever the port holds, as
+/// every other engine serves it (engines.md §3.3).
+pub fn checked_copy(output: &str, node: &str, port: &str) -> JitOp {
+    let message = format!(
+        "`{output}` is None: {node}'s `{port}` answered None, and the pure native tier \
+         cannot carry a `None` to a host: every step is native code and there is no \
+         closure to keep one. Read it through `has_value` or `default_or`, which this \
+         tier answers, or run this program on `native`, which answers None here as the \
+         interpreter does (docs/design/engines.md §3.3)"
+    );
+    let kit = crate::ast::CompiledSlotKit::new(Vec::new(), move |inputs, outputs, _| {
+        if inputs[0] == 0 {
+            panic!("{message}");
+        }
+        outputs[0] = inputs[1];
+    });
+    JitOp::SlotCall {
+        kit: SlotKitRef {
+            kit: std::sync::Arc::new(kit),
+            node: node.into(),
+            apart: true,
+        },
+        scratch_base: 0,
     }
 }
 
@@ -1482,6 +1742,11 @@ pub fn classify_node_typed(node: &dyn PolydatNode, wire_types: &[crate::ast::Por
         // code runs only over present values (engines.md §3.3), and a
         // `None` reaching the step takes the typed path, as it does for
         // `default_or`. A value of any type, since nothing of it is read.
+        // On pure native, a `has_value` or `default_or` over a port whose
+        // step writes its presence is built from that presence instead
+        // (`PolydatAssembler::build_jit_layout`); over any other value a
+        // `None` there could only come from an unset extern, whose pull
+        // the tier refuses, or a step that fails on it first.
         "has_value" => JitOp::ConstU64(1),
         // The named selects are native only between one-slot
         // immediates; any other shape takes the node's kit below.
@@ -2700,6 +2965,15 @@ fn pure_units(
     for &v in volatile {
         if v < class.len() {
             class[v] = 1;
+        }
+    }
+    // A step apart (`SlotKitRef::apart`) is of a class of its own, so it
+    // fuses with nothing.
+    for (i, (op, _, _)) in steps.iter().enumerate() {
+        if let JitOp::SlotCall { kit, .. } = op
+            && kit.apart
+        {
+            class[i] = 2 + i as u64;
         }
     }
     let reads: Vec<Vec<usize>> = inputs_read

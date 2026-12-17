@@ -405,6 +405,342 @@ fn dataset_sources_of_outputs(
         .collect()
 }
 
+/// Where the `None` of each output port of a pure native program would
+/// go ([`PortReach`](crate::compile::jit::PortReach)), for the nodes that
+/// declare they may answer one ([`PolydatNode::may_answer_none`]) and
+/// that a run runs (a compile-constant node is folded at build, and its
+/// `None` refused there, `JitCore::fold_constants`).
+///
+/// A port is strict when it is an output something reads by name
+/// ([`ResolvedDag::read_by_name`]: a host, a tool, a fold's rounds), or
+/// a step reads it that does not take a `None`; it is a presence port
+/// when every step that reads it is `has_value`, or `default_or` reading
+/// it as its value where both of its wires and its output are one slot
+/// of an immediate, the two readers a pure native step answers from a
+/// presence slot (`build_jit_layout`); and it is unread otherwise. A
+/// copy (`identity`, the `__port_` of a module's or a record's member)
+/// hands its source on as it is: a port read by a copy reaches where the
+/// copy's output does, and the copy reads its source's presence slot as
+/// its own. A copy of one word of an immediate that is an output the
+/// kernel lists, a host's to read, is checked: only a read of that output sees its source's
+/// `None`, so the copy reads the presence and fails there, a unit of
+/// its own that no other read runs (`jit::checked_copy`); a named
+/// output that is no such copy is strict.
+#[cfg(feature = "jit")]
+struct PureNoneReach {
+    /// Per node, its ports' reach.
+    ports: Vec<Vec<crate::compile::jit::PortReach>>,
+    /// Per node, whether it may answer `None` and is not
+    /// compile-constant: the nodes whose reach a step is built from.
+    answers: Vec<bool>,
+    /// Per node, the name a host reads it by, for a copy of one word of
+    /// an immediate that is an output the kernel lists
+    /// ([`ResolvedDag::listed`]): its read is the one that sees its
+    /// source's `None`, so it reads its source's presence and fails
+    /// there alone (`jit::checked_copy`).
+    checked: Vec<Option<String>>,
+}
+
+#[cfg(feature = "jit")]
+impl PureNoneReach {
+    #[inline(never)]
+    fn of(resolved: &ResolvedDag) -> Self {
+        use crate::compile::jit::PortReach;
+        let constant = PolydatAssembler::constant_nodes(resolved);
+        let count = resolved.nodes.len();
+        // Per node and port, the steps that read it and at which wire.
+        let mut readers: Vec<Vec<Vec<(usize, usize)>>> = resolved
+            .nodes
+            .iter()
+            .map(|node| vec![Vec::new(); node.meta().outs.len()])
+            .collect();
+        for (reader, sources) in resolved.wiring.iter().enumerate() {
+            for (i, source) in sources.iter().enumerate() {
+                if let WireSource::NodeOutput(n, p) = source
+                    && let Some(port) = readers.get_mut(*n).and_then(|ps| ps.get_mut(*p))
+                {
+                    port.push((reader, i));
+                }
+            }
+        }
+        let mut ports: Vec<Vec<PortReach>> = resolved
+            .nodes
+            .iter()
+            .map(|node| vec![PortReach::Unread; node.meta().outs.len()])
+            .collect();
+        let mut checked: Vec<Option<String>> = vec![None; count];
+        // The outputs a host reads, which a check may stand for; the
+        // program's machinery reads the others (a fold's rounds read
+        // `__fold_x`) as a step does.
+        let listed: std::collections::HashSet<&str> =
+            resolved.listed.iter().map(String::as_str).collect();
+        let mut names: Vec<(&String, usize, usize)> = resolved
+            .output_map
+            .iter()
+            .filter(|(name, _)| resolved.read_by_name(name))
+            .map(|(name, &(n, p))| (name, n, p))
+            .collect();
+        // In name order, so the name a check reports is the same on
+        // every build.
+        names.sort();
+        for (name, n, p) in names {
+            let one_word = resolved.nodes[n].meta().outs.get(p).is_some_and(|o| {
+                o.typ.slot_width() == 1 && o.typ.slot_color() != crate::ast::SlotColor::Ref2
+            });
+            let reach = if listed.contains(name.as_str())
+                && Self::is_copy(resolved, n)
+                && one_word
+                && checked[n].is_none()
+            {
+                checked[n] = Some(name.clone());
+                PortReach::Presence
+            } else {
+                PortReach::Strict
+            };
+            if let Some(port) = ports.get_mut(n).and_then(|ps| ps.get_mut(p)) {
+                *port = match (*port, reach) {
+                    (PortReach::Unread, r) => r,
+                    _ => PortReach::Strict,
+                };
+            }
+        }
+        // A reader comes after what it reads, so a copy's reach is known
+        // before its source's is taken from it.
+        for n in (0..count).rev() {
+            for p in 0..ports[n].len() {
+                let mut reach = ports[n][p];
+                for &(reader, i) in &readers[n][p] {
+                    let by = if Self::is_copy(resolved, reader) {
+                        ports[reader][0]
+                    } else if i == 0 && Self::answers_from_presence(resolved, reader) {
+                        PortReach::Presence
+                    } else {
+                        PortReach::Strict
+                    };
+                    reach = match (reach, by) {
+                        (PortReach::Strict, _) | (_, PortReach::Strict) => PortReach::Strict,
+                        (PortReach::Presence, _) | (_, PortReach::Presence) => PortReach::Presence,
+                        _ => PortReach::Unread,
+                    };
+                }
+                ports[n][p] = reach;
+            }
+        }
+        let answers = (0..count)
+            .map(|i| resolved.nodes[i].may_answer_none() && !constant[i])
+            .collect();
+        PureNoneReach {
+            ports,
+            answers,
+            checked,
+        }
+    }
+
+    /// Whether `node` is a copy of its one wire: `identity`, or a
+    /// compiler's `__port_` passthrough.
+    fn is_copy(resolved: &ResolvedDag, node: usize) -> bool {
+        let meta = resolved.nodes[node].meta();
+        (meta.name == "identity" || meta.name.starts_with("__port_"))
+            && meta.outs.len() == 1
+            && resolved.wiring[node].len() == 1
+    }
+
+    /// Whether `reader` is a node a pure native step answers from its
+    /// first wire's presence slot: `has_value`, or `default_or` over one
+    /// slot of an immediate.
+    fn answers_from_presence(resolved: &ResolvedDag, reader: usize) -> bool {
+        let meta = resolved.nodes[reader].meta();
+        if meta.outs.len() != 1 {
+            return false;
+        }
+        match meta.name.as_str() {
+            "has_value" => resolved.wiring[reader].len() == 1,
+            "default_or" => {
+                let one_word = |t: PortType| {
+                    t.slot_width() == 1 && t.slot_color() != crate::ast::SlotColor::Ref2
+                };
+                resolved.wiring[reader].len() == 2
+                    && one_word(meta.outs[0].typ)
+                    && wire_types_of(resolved, reader).into_iter().all(one_word)
+            }
+            _ => false,
+        }
+    }
+
+    /// The reach of `node`'s ports, for a node that may answer `None`
+    /// and is not compile-constant.
+    fn of_node(&self, node: usize) -> Option<&[crate::compile::jit::PortReach]> {
+        if *self.answers.get(node)? {
+            Some(&self.ports[node])
+        } else {
+            None
+        }
+    }
+}
+
+/// The pure native step of `node`, a node that may answer `None` whose
+/// ports reach where `ports` says ([`PureNoneReach`]), in place of
+/// `op`, its lowering (`jit::presence_slot_call`): its members kit
+/// where it has one; and where a port reaches a presence reader, its
+/// kit that may answer `None` on every output, or, for a node lowered to
+/// a dedicated operation that leaves on its `None`
+/// (`JitOp::leaves_on_none`, a division), its `u64` form that says it,
+/// called as a kit. `None` where the node has none of these, or no
+/// port reaches a presence reader and it has no members kit: `op`
+/// stays, failing on a `None` as before. `value_slots` is how many
+/// output slots its ports span.
+#[cfg(feature = "jit")]
+#[inline(never)]
+fn presence_step(
+    node: &dyn PolydatNode,
+    wire_types: &[PortType],
+    op: &crate::compile::jit::JitOp,
+    ports: &[crate::compile::jit::PortReach],
+    value_slots: usize,
+) -> Option<crate::compile::jit::JitOp> {
+    use crate::compile::jit::{JitOp, PortReach, PortWords, PresenceSource};
+    let pure = crate::compile::select::Engine::PureNative(Provenance::Auto);
+    let presence = ports.contains(&PortReach::Presence);
+    let source = match (node.compiled_slot_members(wire_types, pure), op) {
+        (Some(members), JitOp::SlotCall { .. }) => PresenceSource::Members(members),
+        (None, JitOp::SlotCall { kit, .. }) if presence && kit.kit.op.may_answer_none() => {
+            PresenceSource::Whole(std::sync::Arc::clone(&kit.kit))
+        }
+        (None, op) if presence && op.leaves_on_none() => {
+            let maybe = node.compiled_u64_maybe()?;
+            PresenceSource::Whole(std::sync::Arc::new(
+                crate::ast::CompiledSlotKit::may_answer_none(Vec::new(), move |ins, outs, _| {
+                    maybe(ins, outs)
+                }),
+            ))
+        }
+        _ => return None,
+    };
+    let scratch = match &source {
+        PresenceSource::Members(members) => &members.scratch,
+        PresenceSource::Whole(kit) => &kit.scratch,
+    };
+    // Each port's slots, and for a pair the kit's entry it names: the
+    // kit's publishing entries pair with its `Ref2` ports in port order
+    // (`scratch_pairs`).
+    let mut publishing = scratch
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            !matches!(
+                e,
+                crate::ast::ScratchElem::Slots
+                    | crate::ast::ScratchElem::Kernels
+                    | crate::ast::ScratchElem::State
+                    | crate::ast::ScratchElem::Late
+            )
+        })
+        .map(|(k, _)| k);
+    let meta = node.meta();
+    let mut offset = 0;
+    let words: Vec<PortWords> = meta
+        .outs
+        .iter()
+        .map(|o| {
+            let width = o.typ.slot_width();
+            let at = offset;
+            offset += width;
+            if o.typ.slot_color() == crate::ast::SlotColor::Ref2 {
+                PortWords::Pair {
+                    offset: at,
+                    entry: publishing.next(),
+                }
+            } else {
+                PortWords::Immediate { offset: at, width }
+            }
+        })
+        .collect();
+    if offset != value_slots {
+        return None;
+    }
+    let names: Vec<&str> = meta.outs.iter().map(|o| o.name.as_str()).collect();
+    crate::compile::jit::presence_slot_call(
+        source,
+        &meta.name,
+        &names,
+        value_slots,
+        words,
+        ports.to_vec(),
+    )
+}
+
+/// For a pure native kernel: a copy for each listed output that is a
+/// port of a node that may answer `None` and that only `has_value`, and
+/// `default_or` as its value, read besides the host, as `a` is in `a := vec_at_i32(v, i)` and
+/// `d := default_or(a, 0)`. The output is read by the copy from then on,
+/// so the host's read of it is the copy's, which reads the port's
+/// presence and fails there alone, and the port's other readers take
+/// its `None` from its presence slot ([`PureNoneReach`]). Without the
+/// copy the name would make the port strict, and `d` would fail where
+/// `a` is `None`. A port of one word of an immediate only, of a node a
+/// run runs; every other output stays as it is, so a program with no
+/// such output is built as before.
+#[cfg(feature = "jit")]
+#[inline(never)]
+fn copy_checked_outputs(resolved: &mut ResolvedDag) {
+    let constant = PolydatAssembler::constant_nodes(resolved);
+    let listed: std::collections::HashSet<String> = resolved.listed.iter().cloned().collect();
+    // Whether some step reads the port and each that does is a presence
+    // reader reading it as its first wire: otherwise the port stays
+    // strict, and keeps its name, which a failure there is reported by.
+    let read_by_presence = |resolved: &ResolvedDag, n: usize, p: usize| {
+        let mut reads = resolved
+            .wiring
+            .iter()
+            .enumerate()
+            .flat_map(|(reader, sources)| {
+                sources.iter().enumerate().filter_map(move |(i, s)| {
+                    matches!(s, WireSource::NodeOutput(m, q) if *m == n && *q == p)
+                        .then_some((reader, i))
+                })
+            })
+            .peekable();
+        reads.peek().is_some()
+            && reads
+                .all(|(reader, i)| i == 0 && PureNoneReach::answers_from_presence(resolved, reader))
+    };
+    let mut names: Vec<(String, usize, usize)> = resolved
+        .output_map
+        .iter()
+        .filter(|(name, _)| listed.contains(*name))
+        .map(|(name, &(n, p))| (name.clone(), n, p))
+        .filter(|&(_, n, p)| {
+            let node = &resolved.nodes[n];
+            let one_word = node.meta().outs.get(p).is_some_and(|o| {
+                o.typ.slot_width() == 1 && o.typ.slot_color() != crate::ast::SlotColor::Ref2
+            });
+            node.may_answer_none()
+                && !constant[n]
+                && one_word
+                && !PureNoneReach::is_copy(resolved, n)
+        })
+        .collect();
+    names.sort();
+    for (name, n, p) in names {
+        if !read_by_presence(resolved, n, p) {
+            continue;
+        }
+        let ty = resolved.nodes[n].meta().outs[p].typ;
+        let copy = resolved.nodes.len();
+        resolved
+            .nodes
+            .push(Box::new(crate::library::identity::Identity::new(ty)));
+        resolved.wiring.push(vec![WireSource::NodeOutput(n, p)]);
+        if !resolved.not_native.is_empty() {
+            resolved.not_native.push(None);
+        }
+        if !resolved.ranks.is_empty() {
+            resolved.ranks.push(vec![copy].into_boxed_slice());
+        }
+        resolved.output_map.insert(name, (copy, 0));
+    }
+}
+
 /// Validated, topologically sorted intermediate form.
 pub(crate) struct ResolvedDag {
     /// Nodes in topological order.
@@ -456,6 +792,14 @@ pub(crate) struct ResolvedDag {
     /// The outputs a kernel lists, in declaration order
     /// ([`listed_outputs`]).
     pub(crate) listed: ListedOutputs,
+    /// The outputs a module body binds, named under the prefix it was
+    /// inlined under (`__m_0_y`,
+    /// [`PolydatAssembler::mark_module_prefix`]). A host reads a module
+    /// through the outputs its call binds, never these, so a pure
+    /// native step's `None` does not fail for one of them alone
+    /// ([`PureNoneReach`]).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) module_bindings: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 /// The outputs a kernel lists
@@ -495,6 +839,18 @@ fn listed_outputs(
 /// rewrite of the graph keeps, where a node's index is not kept.
 pub(crate) type FailureLabels = std::sync::Arc<HashMap<String, String>>;
 impl ResolvedDag {
+    /// Whether the output `name` is one something reads by its name: a
+    /// host, a tool, or the program's own machinery (a fold's rounds read
+    /// `__fold_out_0`). A part of an expression the compiler names
+    /// (`q__anon_0`) and a module body's own binding (`__m_0_y`,
+    /// [`Self::module_bindings`]) are read through the wires of what
+    /// reads them, never by name: a host reads a module through the
+    /// outputs its call binds.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn read_by_name(&self, name: &str) -> bool {
+        !name.contains("__anon_") && !self.module_bindings.contains(name)
+    }
+
     /// Coordinate input names (for P2/P3 kernels that use positional u64 buffers).
     fn input_names(&self) -> Vec<String> {
         self.input_defs[..self.coord_count]
@@ -1260,6 +1616,10 @@ pub struct PolydatAssembler {
     /// `__emit`), which a kernel never lists, whatever their names read
     /// as ([`Self::mark_tool_output`]).
     tool_outputs: std::collections::HashSet<String>,
+    /// The prefix of each module body inlined into the program
+    /// (`__m_0_`), under which the body's bindings are named
+    /// ([`Self::mark_module_prefix`]).
+    module_prefixes: Vec<String>,
 }
 
 /// `(coord_slots, total_slots, steps, named outputs, ref-slot
@@ -1335,7 +1695,16 @@ impl PolydatAssembler {
             call_labels: HashMap::new(),
             written_outputs: std::collections::HashSet::new(),
             tool_outputs: std::collections::HashSet::new(),
+            module_prefixes: Vec::new(),
         }
+    }
+
+    /// Mark `prefix` as the one a module body was inlined under
+    /// (`__m_0_`): the outputs named under it are the body's own
+    /// bindings, which a host reads only through the outputs the call
+    /// binds (`ResolvedDag::module_bindings`).
+    pub(crate) fn mark_module_prefix(&mut self, prefix: &str) {
+        self.module_prefixes.push(prefix.to_string());
     }
 
     /// Label the node `node` with what the program wrote for it,
@@ -2239,12 +2608,27 @@ impl PolydatAssembler {
     /// ([`forwards_extern_pair`], compiled_handles.md §3), and the plan
     /// records each such port (`ScratchPlan::forwarded`). A native
     /// cone's layout keeps the copy.
+    ///
+    /// With `pure`, the layout of a pure native kernel, which keeps no
+    /// `None`: a step whose kit may answer `None` (a members kit, or a
+    /// kit that answers `None` on every output) runs it wrapped by
+    /// [`PureNoneReach`], so its `None` reaches `has_value` and
+    /// `default_or` as a presence slot of its own, fails where another
+    /// step or a host reads it, and is not observed where no one does
+    /// (`jit::presence_slot_call`, engines.md §3.3). The presence slots
+    /// follow the layout's slots.
     #[cfg(feature = "jit")]
     pub(crate) fn build_jit_layout(
         resolved: &ResolvedDag,
         forward_extern_pairs: bool,
+        pure: bool,
     ) -> Result<JitLayout, String> {
+        use crate::compile::jit::{JitOp, PortReach};
         let layout = slot_layout(resolved);
+        let reach = pure.then(|| PureNoneReach::of(resolved));
+        let mut total_slots = layout.total_slots;
+        // Per output port given one, its presence slot.
+        let mut presence_slots: HashMap<(usize, usize), usize> = HashMap::new();
 
         // Every step's scratch entries are placed in the state's
         // scratch as the steps are laid out (axiom S3): a reference
@@ -2257,14 +2641,70 @@ impl PolydatAssembler {
                 let ins = layout.input_slots(resolved, node_idx);
                 let outs = layout.output_slots(resolved, node_idx);
                 scratch.forwarded.push((ins[0], outs[0], node_idx));
-                jit_steps.push((crate::compile::jit::JitOp::Identity, ins, outs));
+                jit_steps.push((JitOp::Identity, ins, outs));
                 continue;
             }
-            let mut jit_op = crate::compile::jit::classify_node_typed(
-                node.as_ref(),
-                &wire_types_of(resolved, node_idx),
-            );
-            if matches!(jit_op, crate::compile::jit::JitOp::Fallback) {
+            let mut ins = layout.input_slots(resolved, node_idx);
+            let mut outs = layout.output_slots(resolved, node_idx);
+            // A reader of a presence slot: a copy hands it on as its own,
+            // `has_value` is its presence, and `default_or` its value
+            // where present and its fallback otherwise.
+            let present = match resolved.wiring[node_idx].first() {
+                Some(WireSource::NodeOutput(n, p)) if reach.is_some() => {
+                    presence_slots.get(&(*n, *p)).copied()
+                }
+                _ => None,
+            };
+            if let Some(present) = present
+                && PureNoneReach::is_copy(resolved, node_idx)
+            {
+                presence_slots.insert((node_idx, 0), present);
+                // A copy a host reads by name, and only that read, sees
+                // its source's `None`.
+                if let Some(output) = reach.as_ref().and_then(|r| r.checked[node_idx].as_ref())
+                    && let Some(WireSource::NodeOutput(n, p)) = resolved.wiring[node_idx].first()
+                {
+                    let source = resolved.nodes[*n].meta();
+                    let shown =
+                        crate::kernel::wire_as_written(output).unwrap_or_else(|| output.clone());
+                    let op = crate::compile::jit::checked_copy(
+                        &shown,
+                        &source.name,
+                        &source.outs[*p].name,
+                    );
+                    ins.insert(0, present);
+                    jit_steps.push((op, ins, outs));
+                    continue;
+                }
+            } else if let Some(present) = present {
+                let op = if node.meta().name == "has_value" {
+                    ins = vec![present];
+                    JitOp::Identity
+                } else {
+                    ins.insert(0, present);
+                    JitOp::SelectU64
+                };
+                jit_steps.push((op, ins, outs));
+                continue;
+            }
+            let wire_types = wire_types_of(resolved, node_idx);
+            let mut jit_op = crate::compile::jit::classify_node_typed(node.as_ref(), &wire_types);
+            if let Some(ports) = reach.as_ref().and_then(|r| r.of_node(node_idx))
+                && let Some(op) =
+                    presence_step(node.as_ref(), &wire_types, &jit_op, ports, outs.len())
+            {
+                jit_op = op;
+                for (p, _) in ports
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| **r == PortReach::Presence)
+                {
+                    presence_slots.insert((node_idx, p), total_slots);
+                    outs.push(total_slots);
+                    total_slots += 1;
+                }
+            }
+            if matches!(jit_op, JitOp::Fallback) {
                 return Err(format!(
                     "node '{}' has no native form and no kit; pure native code cannot run it",
                     node.meta().name
@@ -2280,11 +2720,7 @@ impl PolydatAssembler {
                 base,
             ));
             scratch.elems.extend(elems);
-            jit_steps.push((
-                jit_op,
-                layout.input_slots(resolved, node_idx),
-                layout.output_slots(resolved, node_idx),
-            ));
+            jit_steps.push((jit_op, ins, outs));
         }
 
         let output_map = layout.named_outputs(resolved);
@@ -2303,7 +2739,7 @@ impl PolydatAssembler {
             .collect();
         Ok((
             layout.coord_slots,
-            layout.total_slots,
+            total_slots,
             jit_steps,
             output_map,
             scratch,
@@ -2327,12 +2763,14 @@ impl PolydatAssembler {
     }
 
     #[cfg(feature = "jit")]
+    #[inline(never)]
     fn jit_push_pull_from(
-        resolved: ResolvedDag,
+        mut resolved: ResolvedDag,
     ) -> Result<crate::compile::jit::JitKernelPushPull, KernelError> {
+        copy_checked_outputs(&mut resolved);
         let _coord_names = resolved.input_names();
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
-            Self::build_jit_layout(&resolved, true).map_err(Self::refused_by_pure_native)?;
+            Self::build_jit_layout(&resolved, true, true).map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
         let deps = Self::pure_native_dependents(&resolved);
         let externs = Self::pure_native_externs(&resolved)?;
@@ -2609,17 +3047,25 @@ impl PolydatAssembler {
     }
 
     #[cfg(feature = "jit")]
+    #[inline(never)]
     fn jit_raw_from(
-        resolved: ResolvedDag,
+        mut resolved: ResolvedDag,
         rounds: Option<&RoundsSpec>,
     ) -> Result<crate::compile::jit::JitKernelRaw, KernelError> {
+        if rounds.is_none() {
+            copy_checked_outputs(&mut resolved);
+        }
         let _coord_names = resolved.input_names();
         // A body run as rounds keeps its extern ports' copies: a round
         // writes the pairs of the inputs it carries itself, so the
         // extern table is not their owner, and a forward would tie what
-        // a step reads to what a step of the round before wrote.
+        // a step reads to what a step of the round before wrote. It keeps
+        // its steps' `None` as the tier does without presence slots too:
+        // a round leaves its code at a step's `None`, and the fold goes
+        // on over typed values from that round (`library::fold`), on the
+        // fold's own program, which carries the `None` on native.
         let (coord_count, total_slots, jit_steps, output_map, scratch, volatile) =
-            Self::build_jit_layout(&resolved, rounds.is_none())
+            Self::build_jit_layout(&resolved, rounds.is_none(), rounds.is_none())
                 .map_err(Self::refused_by_pure_native)?;
         let (guard, types) = Self::jit_slot_info(&resolved);
         let deps = Self::pure_native_dependents(&resolved);
@@ -3641,6 +4087,18 @@ impl PolydatAssembler {
             &self.written_outputs,
             &self.tool_outputs,
         );
+        let module_bindings: std::sync::Arc<std::collections::HashSet<String>> =
+            std::sync::Arc::new(
+                self.output_order
+                    .iter()
+                    .filter(|n| {
+                        self.module_prefixes
+                            .iter()
+                            .any(|p| n.starts_with(p.as_str()))
+                    })
+                    .cloned()
+                    .collect(),
+            );
 
         // Structural type-round-trip lint (see
         // `compile::roundtrip_lint`): a value modulated `T → Y → … → T`
@@ -3688,6 +4146,7 @@ impl PolydatAssembler {
                 folds: self.folds,
                 labels,
                 listed,
+                module_bindings: module_bindings.clone(),
             };
             Self::log_forms(&resolved_view, log);
             return Ok(resolved_view);
@@ -3712,6 +4171,7 @@ impl PolydatAssembler {
             folds: self.folds,
             labels,
             listed,
+            module_bindings,
         })
     }
 }

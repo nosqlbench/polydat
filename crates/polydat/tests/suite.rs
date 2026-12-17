@@ -201,6 +201,8 @@ mod predicate_members;
 mod predicate_operands;
 #[path = "program_identity.rs"]
 mod program_identity;
+#[path = "pure_native_presence.rs"]
+mod pure_native_presence;
 #[path = "range_bounds.rs"]
 mod range_bounds;
 #[path = "record_member_sources.rs"]

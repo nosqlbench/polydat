@@ -76,10 +76,12 @@
 //!   ([`engines`]); each answers the same output names and the same
 //!   values over five cycles, the traversals' included. Pure native
 //!   carries no `None`, so it is left out of a program one of whose
-//!   forms says a value may be `None` ([`Form::may_be_none`]), and held
-//!   to the oracle on every other, where a refusal of a `None` is a
-//!   finding; so is an output the oracle answers `None` in a program no
-//!   form of which says it may. No record member a host sees
+//!   forms says a value may be `None` that a step other than `has_value`
+//!   and `default_or` may read ([`Form::may_be_none`]), and held to the
+//!   oracle on every other, a form whose `None` only those read
+//!   ([`Form::read_by_presence`]) among them, where a refusal of a
+//!   `None` is a finding; so is an output the oracle answers `None` in a
+//!   program no form of which says it may. No record member a host sees
 //!   belongs to a record the compiler named for a nested value
 //!   (`k__anon_2.sum`).
 //! - **Written out.** Where a form has a hand-inlined equivalent
@@ -152,8 +154,14 @@ struct Form {
     inlined: Option<(&'static str, &'static [&'static str])>,
     /// Whether a value the form computes may be `None`, shown by an
     /// output or not: a program holding it is not compared on pure
-    /// native, which carries no `None` (engines.md §3.3).
+    /// native, which carries no `None` (engines.md §3.3), unless
+    /// `presence` says only `has_value` and `default_or` read it.
     none: bool,
+    /// Whether every `None` the form makes is read only by `has_value`,
+    /// or `default_or` as its value, which pure native answers from the
+    /// step's presence slot (engines.md §3.3): a program holding it is
+    /// compared on pure native too.
+    presence: bool,
 }
 
 const fn form(name: &'static str, text: &'static str) -> Form {
@@ -162,6 +170,7 @@ const fn form(name: &'static str, text: &'static str) -> Form {
         text,
         inlined: None,
         none: false,
+        presence: false,
     }
 }
 
@@ -169,6 +178,14 @@ impl Form {
     /// The form, one of whose values may be `None`.
     const fn may_be_none(mut self) -> Self {
         self.none = true;
+        self
+    }
+
+    /// The form, one of whose values may be `None` and is read only by
+    /// `has_value`, or by `default_or` as its value.
+    const fn read_by_presence(mut self) -> Self {
+        self.none = true;
+        self.presence = true;
         self
     }
 }
@@ -184,6 +201,7 @@ const fn inlined(
         text,
         inlined: Some((by_hand, outputs)),
         none: false,
+        presence: false,
     }
 }
 
@@ -864,7 +882,19 @@ const PREDICATES: &[Form] = &[
         "`has_value` over a value that may be `None`",
         "p_ok := has_value(vec_at([1, 2], @X@))\n",
     )
-    .may_be_none(),
+    .read_by_presence(),
+    form(
+        "`default_or` over a division by zero and an index past the end",
+        "p_dv := default_or(10 / ((@X@) % 3), 99)\np_dx := default_or(vec_at([1, 2], @X@), 7)\n",
+    )
+    .read_by_presence(),
+    form(
+        "`has_value` over a profile's settled scale in a module",
+        "p_m(w: vec_f64) -> (ok: bool, at: u64) := {\n    pr := stability_profile(w, [4])\n    \
+         ok := has_value(pr.settled_scale)\n    at := default_or(pr.settled_scale, 0)\n}\n\
+         p_s := p_m([1.0, 1.0, 1.0, (@X@) as f64])\n",
+    )
+    .read_by_presence(),
     form(
         "the `stable` member of `stability`",
         "p_ok := stability(p_xs, 0.1, 2).stable && true\np_s := stability(p_xs, 0.1, @N@ + 1)\np_l := p_s.level\n",
@@ -1884,7 +1914,9 @@ fn check_mutant(source: &str) -> Vec<String> {
 fn check_plan(plan: Plan, seed: u64, sweep: bool) -> Checked {
     let n = 1 + seed % 6;
     let source = assemble(&plan, &plan.sections(), n, "");
-    let may_be_none = plan.forms().iter().any(|f| f.none);
+    // A form whose `None` only `has_value` and `default_or` read leaves
+    // the program on pure native (engines.md §3.3).
+    let may_be_none = plan.forms().iter().any(|f| f.none && !f.presence);
     let (mut checked, run) = check_builds(&source, sweep, may_be_none);
     if let Some(run) = &run {
         let (failures, any) = check_inlined(&plan, n, run);

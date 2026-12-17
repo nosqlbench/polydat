@@ -94,7 +94,10 @@ How the parts work and how to use them from a host program.
   lockfile picks up every crate the release publishes.
 - [Porting to 0.20.0](guides/porting_to_0_20_0.md): every change a host
   sees from 0.19.0 to 0.20.0: a scope module built under a parent reads
-  the parent's records as the parent does.
+  the parent's records as the parent does, and pure native answers a
+  node's `None` where `has_value` or `default_or` reads it, so issue #3's
+  windowed stability rule answers on every engine for a window that
+  settles nowhere.
 - [Porting to 0.19.0](guides/porting_to_0_19_0.md): every change a host
   sees from 0.18.0 to 0.19.0: a list literal of values computed per
   cycle (`[n]`), the postfix index and slice of a list (`p.stable[0]`,

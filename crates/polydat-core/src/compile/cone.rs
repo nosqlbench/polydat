@@ -1340,6 +1340,7 @@ mod jit_impl {
             ranks: Vec::new(),
             labels: dag.labels.clone(),
             listed: dag.listed.clone(),
+            module_bindings: dag.module_bindings.clone(),
         };
 
         let restore = |sub_nodes: Vec<Box<dyn PolydatNode>>,
@@ -1349,7 +1350,7 @@ mod jit_impl {
             }
         };
 
-        let layout = match PolydatAssembler::build_jit_layout(&sub, false) {
+        let layout = match PolydatAssembler::build_jit_layout(&sub, false, false) {
             Ok(l) => l,
             Err(e) => {
                 restore(sub.nodes, nodes);

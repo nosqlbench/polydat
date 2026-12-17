@@ -56,10 +56,10 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-/// Every engine that keeps a `None`, in every provenance mode it has:
-/// the interpreter with each cone mode, the closure tier in all four
-/// modes, native in all but push alone.
-fn engines_with_none() -> Vec<Engine> {
+/// Every engine, in every provenance mode it has: the interpreter with
+/// each cone mode, the closure tier in all four modes, native in all but
+/// push alone, and pure native in raw and push-pull.
+fn engines() -> Vec<Engine> {
     let mut all = vec![
         Engine::Interpreter(JitMode::Off),
         Engine::Interpreter(JitMode::Auto),
@@ -77,20 +77,11 @@ fn engines_with_none() -> Vec<Engine> {
         for provenance in [Provenance::Raw, Provenance::Pull, Provenance::PushPull] {
             all.push(Engine::Native(provenance));
         }
+        for provenance in [Provenance::Raw, Provenance::PushPull] {
+            all.push(Engine::PureNative(provenance));
+        }
     }
     all
-}
-
-/// Pure native, in both its modes, where the build has it.
-fn pure_native() -> Vec<Engine> {
-    if cfg!(feature = "jit") {
-        vec![
-            Engine::PureNative(Provenance::Raw),
-            Engine::PureNative(Provenance::PushPull),
-        ]
-    } else {
-        Vec::new()
-    }
 }
 
 /// The rule as the issue writes it, in the syntax polydat has: the
@@ -171,13 +162,15 @@ fn scale_profile(samples: &[f64], scale: u64, buckets: usize, margin: f64) -> (f
 
 /// What the program answers for `rates`, computed in Rust: the window's
 /// length, whether the window has settled, and whether some fixed scale
-/// qualifies.
+/// qualifies. A window shorter than the six buckets has no profile at
+/// its one scale (a scale below the bucket count), so it has not
+/// settled.
 fn expected(rates: &[f64], step_s: f64, round: f64) -> (u64, bool, bool) {
     let last = rates[rates.len() - 1];
     let need = (round / (step_s * last)).ceil() as u64;
     let n = need.max(6).min(rates.len() as u64);
     let window = &rates[rates.len() - n as usize..];
-    let (_, settled) = scale_profile(window, n, 6, 0.05);
+    let settled = n >= 6 && scale_profile(window, n, 6, 0.05).1;
     let any = SCALES.iter().any(|&k| {
         let (center, stable) = scale_profile(rates, k, 6, 0.05);
         stable && center * step_s * k as f64 >= round
@@ -186,8 +179,9 @@ fn expected(rates: &[f64], step_s: f64, round: f64) -> (u64, bool, bool) {
 }
 
 /// The windows the host cuts: steady at 10 with a small jitter, a slow
-/// ramp, a level that steps up late, a short steady window, and a
-/// steady window at a rate so low that the round needs every sample.
+/// ramp, a level that steps up late, a short steady window, one shorter
+/// than the six buckets, and a steady window at a rate so low that the
+/// round needs every sample.
 fn cases() -> Vec<(&'static str, Vec<f64>, f64)> {
     let jitter = |i: usize| [0.0, 0.02, -0.01, 0.01, -0.02, 0.0][i % 6];
     vec![
@@ -212,6 +206,11 @@ fn cases() -> Vec<(&'static str, Vec<f64>, f64)> {
             1500.0,
         ),
         ("short", (0..8).map(|i| 4.0 + jitter(i)).collect(), 150.0),
+        (
+            "fewer than the buckets",
+            (0..5).map(|i| 4.0 + jitter(i)).collect(),
+            150.0,
+        ),
         (
             "slow rate",
             (0..40).map(|i| 0.5 + jitter(i) / 10.0).collect(),
@@ -242,9 +241,13 @@ fn answers(engine: Engine, rates: &[f64], round: f64) -> (Value, Value, Value, V
 }
 
 /// The rule and its variant answer what Rust computes, on every engine
-/// that keeps a `None`, for every window: the window's length per
-/// cycle, the settled verdict at the one computed scale, and the
-/// variant's fold over the zipped members and scales.
+/// and in every provenance mode, pure native among them, for every
+/// window: the window's length per cycle, the settled verdict at the
+/// one computed scale, and the variant's fold over the zipped members
+/// and scales. A window that settles nowhere, or is too short for a
+/// profile at all, is a `None` the rule asks `has_value` about, which
+/// pure native answers from the step's presence slot
+/// (engines.md §3.3).
 #[test]
 fn the_rule_and_its_variant_answer_as_computed_on_every_engine() {
     let mut settled_seen = [false, false];
@@ -255,7 +258,7 @@ fn the_rule_and_its_variant_answer_as_computed_on_every_engine() {
         any_seen[usize::from(any)] = true;
         let first = scale_profile(&rates, 6, 6, 0.05).1;
         let window = f64s(&rates[rates.len() - n as usize..]);
-        for engine in engines_with_none() {
+        for engine in engines() {
             assert_eq!(
                 answers(engine, &rates, round),
                 (
@@ -274,39 +277,51 @@ fn the_rule_and_its_variant_answer_as_computed_on_every_engine() {
     assert_eq!(any_seen, [true, true]);
 }
 
-/// Pure native answers alike where every member of each profile has a
-/// value, and fails by the node's name where a profile has settled at
-/// no scale, which a compiled slot cannot say (`stability_profile`'s
-/// `settled_*` are `None` then, library_catalog.md).
+/// The variant's profile is a named output, so a host can read its
+/// members: where it settles at none of its scales, `p.settled_scale`
+/// is `None` on every engine that keeps one, and on pure native the
+/// read of it fails naming it, the one read that sees the `None`; every
+/// other read is served, before it and after it.
 #[test]
-fn pure_native_answers_alike_where_every_profile_settles() {
-    for engine in pure_native() {
-        let mut outcomes = [false, false];
-        for (what, rates, round) in cases() {
-            let (n, ok, any) = expected(&rates, 2.0, round);
-            // Each profile has a settled scale: the rule's, and the
-            // variant's at one of its fixed scales.
-            let every_profile_settles =
-                ok && SCALES.iter().any(|&k| scale_profile(&rates, k, 6, 0.05).1);
-            outcomes[usize::from(every_profile_settles)] = true;
-            let run = std::panic::catch_unwind(|| answers(engine, &rates, round));
-            match run {
-                Ok((got_n, got_ok, got_any, _, _)) => {
-                    assert!(every_profile_settles, "{engine}: {what} answered");
-                    assert_eq!(
-                        (got_n, got_ok, got_any),
-                        (Value::U64(n), Value::Bool(ok), Value::Bool(any)),
-                        "{engine}: {what}"
-                    );
-                }
-                Err(_) => assert!(!every_profile_settles, "{engine}: {what} failed"),
-            }
+fn a_named_member_that_is_none_fails_only_its_own_read_on_pure_native() {
+    // A rate that grows by a tenth each step: steady at no scale.
+    let rates: Vec<f64> = (0..40).map(|i| 10.0 * 1.1f64.powi(i)).collect();
+    let (_, ok, any) = expected(&rates, 2.0, 150.0);
+    let first = scale_profile(&rates, 6, 6, 0.05).1;
+    // No fixed scale of the ramp is stable.
+    assert!(SCALES.iter().all(|&k| !scale_profile(&rates, k, 6, 0.05).1));
+    for engine in engines() {
+        let mut k = compile(PROGRAM, &CompileOptions::default().engine(engine))
+            .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        k.set_input("rates", f64s(&rates)).unwrap();
+        k.put_coordinates(&[0]);
+        assert_eq!(k.pull("ok"), Value::Bool(ok), "{engine}");
+        assert_eq!(k.pull("any"), Value::Bool(any), "{engine}");
+        if matches!(engine, Engine::PureNative(_)) {
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                k.pull("p.settled_scale")
+            }))
+            .expect_err("pure native cannot carry a None to a host");
+            let text = failure
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                text.starts_with(
+                    "`p.settled_scale` is None: stability_profile's `settled_scale` answered \
+                     None, and the pure native tier cannot carry a `None` to a host: every \
+                     step is native code and there is no closure to keep one. Read it \
+                     through `has_value` or `default_or`, which this tier answers, or run \
+                     this program on `native`, which answers None here as the interpreter \
+                     does (docs/design/engines.md §3.3)"
+                ),
+                "{engine}: {text}"
+            );
+        } else {
+            assert_eq!(k.pull("p.settled_scale"), Value::None, "{engine}");
         }
-        assert_eq!(
-            outcomes,
-            [true, true],
-            "{engine}: both outcomes are reached"
-        );
+        assert_eq!(k.pull("first"), Value::Bool(first), "{engine}");
+        assert_eq!(k.pull("any"), Value::Bool(any), "{engine}");
     }
 }
 
@@ -358,8 +373,7 @@ const PER_CYCLE: &[(&str, &str)] = &[
 #[test]
 fn a_list_made_or_cut_per_cycle_allocates_nothing_on_a_compiled_engine() {
     const READS: u64 = 64;
-    let mut engines = engines_with_none();
-    engines.extend(pure_native());
+    let engines = engines();
     for (what, src) in PER_CYCLE {
         for &engine in &engines {
             let mut k = compile(src, &CompileOptions::default().engine(engine))
@@ -390,8 +404,7 @@ fn a_list_made_or_cut_per_cycle_allocates_nothing_on_a_compiled_engine() {
 /// Every engine answers the per-cycle lists alike, read whole.
 #[test]
 fn a_list_made_or_cut_per_cycle_answers_alike_on_every_engine() {
-    let mut engines = engines_with_none();
-    engines.extend(pure_native());
+    let engines = engines();
     for (what, src) in PER_CYCLE {
         let read = |engine: Engine| -> Vec<(Value, Value)> {
             let mut k = compile(src, &CompileOptions::default().engine(engine))

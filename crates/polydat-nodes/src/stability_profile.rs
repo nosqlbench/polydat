@@ -784,10 +784,14 @@ fn run_kit(
     Some(settled)
 }
 
-/// The node's slot kit, which pure native runs: it keeps no `None`, so
-/// an answer of `None`, on every output or on the settled members
-/// alone, fails by the node's name (engines.md §3.3). Every engine that
-/// keeps `None` runs [`compiled_members`] instead.
+/// The node's slot kit, whose scratch layout every compiled step lays
+/// the node's entries out by: it keeps no `None`, so an answer of
+/// `None`, on every output or on the settled members alone, fails by
+/// the node's name. No engine runs it where it can run
+/// [`compiled_members`]: every engine that keeps `None` runs that kit
+/// in the step's typed evaluation, and pure native runs it wrapped, so a
+/// settled member's `None` reaches `has_value` and `default_or` and
+/// fails only where another step or a host reads it (engines.md §3.3).
 fn compiled_slot(
     node: &StabilityProfile,
     _wire_types: &[polydat::ast::PortType],

@@ -399,7 +399,8 @@ the issue's spelling stays apart.
 - **Pure native cannot carry a profile that settled nowhere.**
   `stability_profile`'s `settled_scale` and `settled_value` are `None`
   then, and pure native fails by the node's name, as in 0.18.0; the rule
-  answers on every other engine.
+  answers on every other engine. 0.20.0 answers it on pure native too
+  ([Porting to 0.20.0](porting_to_0_20_0.md), Part 2).
 - **The interpreter allocates the list a computed literal hands on**,
   four allocations per evaluation, and a native cone on the interpreter
   decodes a list it makes or cuts where it hands it to the interpreter.

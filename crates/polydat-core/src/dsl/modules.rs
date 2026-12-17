@@ -432,6 +432,7 @@ impl Compiler {
         // Generate a unique prefix for this module inlining
         let prefix = format!("__{func_name}_{}_", self.anon_counter);
         self.anon_counter += 1;
+        asm.mark_module_prefix(&prefix);
 
         // An output of a stream type (carried_folds.md §3.4.1) is the
         // module's one output, bound by one target: the body's fold

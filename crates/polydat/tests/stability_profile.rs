@@ -106,8 +106,28 @@ fn members(engine: Engine, args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Ve
     MEMBERS.iter().map(|m| k.pull(&format!("p.{m}"))).collect()
 }
 
+/// Each member of `p` on pure native, read one by one: its value, or
+/// `None` where its read fails, as pure native fails the read of a
+/// member that is `None` (engines.md §3.3).
+fn pure_members(engine: Engine, args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Vec<Value> {
+    let src = program(args);
+    let mut k = compile(&src, &CompileOptions::default().engine(engine))
+        .unwrap_or_else(|e| panic!("{engine}: {e}\n{src}"));
+    k.set_input("xs", f64s(xs)).unwrap();
+    k.set_input("ts", i64s(ts)).unwrap();
+    k.set_input("sc", u64s(sc)).unwrap();
+    MEMBERS
+        .iter()
+        .map(|m| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull(&format!("p.{m}"))))
+                .unwrap_or(Value::None)
+        })
+        .collect()
+}
+
 /// The members on every engine that keeps a `None`, which all agree;
-/// pure native agrees too when no member is `None`.
+/// pure native agrees on every member that has a value, and fails the
+/// read of each that is `None`.
 fn profile(args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Vec<Value> {
     let mut engines = engines_with_none().into_iter();
     let first = engines.next().expect("an engine");
@@ -119,10 +139,12 @@ fn profile(args: &str, xs: &[f64], ts: &[i64], sc: &[u64]) -> Vec<Value> {
             "{engine} against {first}: {args}"
         );
     }
-    if !want.contains(&Value::None) {
-        for engine in pure_native() {
-            assert_eq!(members(engine, args, xs, ts, sc), want, "{engine}: {args}");
-        }
+    for engine in pure_native() {
+        assert_eq!(
+            pure_members(engine, args, xs, ts, sc),
+            want,
+            "{engine}: {args}"
+        );
     }
     want
 }
@@ -221,8 +243,9 @@ fn a_slow_ramp_drifts_out_of_the_band() {
     assert_eq!(*member(&p, "settled_value"), Value::None);
 }
 
-/// Pure native keeps no `None`: reading a profile that has not settled
-/// fails there by name, and every other member answers as elsewhere.
+/// Pure native keeps no `None`: reading the settled scale of a profile
+/// that has not settled fails there, naming the member, and every other
+/// member answers as elsewhere, before that read and after it.
 #[test]
 fn pure_native_refuses_an_unsettled_profile_by_name() {
     let xs: Vec<f64> = (0..8).map(|i| i as f64 * 10.0).collect();
@@ -235,17 +258,28 @@ fn pure_native_refuses_an_unsettled_profile_by_name() {
         k.set_input("xs", f64s(&xs)).unwrap();
         k.set_input("ts", i64s(&[])).unwrap();
         k.set_input("sc", u64s(&[8])).unwrap();
-        let failure =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| k.pull("p.settled_scale")))
-                .expect_err("pure native cannot answer None");
-        let text = failure
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default();
-        assert!(
-            text.contains("stability_profile answered None"),
-            "{engine}: {text}"
+        assert_eq!(
+            k.pull("p.stable"),
+            Value::VecBool(SliceArc::from_vec(vec![false]))
         );
+        for member in ["settled_scale", "settled_value"] {
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                k.pull(&format!("p.{member}"))
+            }))
+            .expect_err("pure native cannot answer None");
+            let text = failure
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                text.starts_with(&format!(
+                    "`p.{member}` is None: stability_profile's `{member}` answered None, and \
+                     the pure native tier cannot carry a `None` to a host"
+                )),
+                "{engine}: {text}"
+            );
+        }
+        assert_eq!(k.pull("p.n"), u64s(&[8]), "{engine}");
     }
 }
 
@@ -354,16 +388,13 @@ fn buckets_measure_the_spread_of_local_means() {
 
 /// With one scale equal to the sample count, no buckets and the drift
 /// ignored, `center` is `stability`'s `level` and the spread test is its
-/// `stable`, on every engine; on pure native, which keeps no `None`, over
-/// the windows that settle.
+/// `stable`, on every engine, pure native among them: a window that
+/// settles nowhere leaves `settled_scale` and `settled_value` `None`,
+/// which no read here reads.
 #[test]
 fn one_full_scale_agrees_with_stability() {
-    for engine in engines_with_none() {
+    for engine in every_engine() {
         agrees_with_stability(engine, &AGREEMENT_WINDOWS);
-    }
-    for engine in pure_native() {
-        agrees_with_stability(engine, &AGREEMENT_WINDOWS[..1]);
-        agrees_with_stability(engine, &AGREEMENT_WINDOWS[3..4]);
     }
 }
 
