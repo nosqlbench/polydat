@@ -60,6 +60,34 @@ pub fn try_referenced_names(text: &str) -> Result<BTreeSet<String>, String> {
 /// reference-collection arm minus the diagnostics, so the two stay
 /// in lockstep about what counts as a reference.
 pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
+    collect_refs(expr, out, Projections::Base);
+}
+
+/// The free names a comprehension source's expression `text` reads from
+/// the scope it is evaluated in: [`referenced_names`], but a projection
+/// (`p.xs`, `rows.cursor`) reads the wire its levels flatten to
+/// (`p__xs`, [`projection_wire_name`]) rather than the name it is taken
+/// of, since a scope holds a record's member and a cursor's projection
+/// as that wire and the record or the cursor as no value
+/// (for_traversal.md §3.3). Empty when `text` is not one expression.
+pub fn source_reads(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Ok(expr) = crate::lexer::lex(text).and_then(crate::parser::parse_expression) {
+        collect_refs(&expr, &mut out, Projections::Wire);
+    }
+    out
+}
+
+/// What a projection contributes to the names an expression reads: the
+/// name it is taken of ([`collect_expr_refs`]) or the wire it reads
+/// ([`source_reads`]).
+#[derive(Clone, Copy)]
+enum Projections {
+    Base,
+    Wire,
+}
+
+fn collect_refs(expr: &Expr, out: &mut BTreeSet<String>, projections: Projections) {
     match expr {
         Expr::Ident(name, _) => {
             out.insert(name.clone());
@@ -72,34 +100,40 @@ pub fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
                     Arg::Positional(e) => e,
                     Arg::Named(_, e) => e,
                 };
-                collect_expr_refs(inner, out);
+                collect_refs(inner, out, projections);
             }
         }
         Expr::BinOp(lhs, _, rhs) => {
-            collect_expr_refs(lhs, out);
-            collect_expr_refs(rhs, out);
+            collect_refs(lhs, out, projections);
+            collect_refs(rhs, out, projections);
         }
         // A producer's element names are bound inside its own scope;
         // outer references in its sources resolve at compile time
         // (for_traversal.md §4).
         Expr::For(_) => {}
         Expr::UnaryNeg(inner, _) | Expr::UnaryBitNot(inner, _) | Expr::Cast(inner, _, _) => {
-            collect_expr_refs(inner, out);
+            collect_refs(inner, out, projections);
         }
         Expr::ArrayLit(elems, _) => {
             for e in elems {
-                collect_expr_refs(e, out);
+                collect_refs(e, out, projections);
             }
         }
-        Expr::FieldAccess { source, .. } => {
+        Expr::FieldAccess { source, field, .. } => match projections {
             // `base.vector` references the source wire `base`, and
             // `p.a.b` (source `p__a`) the binding `p`.
-            let base = source.split_once("__").map_or(source.as_str(), |(b, _)| b);
-            out.insert(base.to_string());
-        }
+            Projections::Base => {
+                let base = source.split_once("__").map_or(source.as_str(), |(b, _)| b);
+                out.insert(base.to_string());
+            }
+            // `p.a.b` (source `p__a`) reads the wire `p__a__b`.
+            Projections::Wire => {
+                out.insert(projection_wire_name(source, field));
+            }
+        },
         // A member of a record expression reads what the expression
         // reads.
-        Expr::Member { base, .. } => collect_expr_refs(base, out),
+        Expr::Member { base, .. } => collect_refs(base, out, projections),
         // A string literal reads nothing: the parser desugared every
         // placeholder that parses into a `printf` call, whose arguments
         // are walked above (polydat_grammar.md §9). A hole is no value,

@@ -2364,11 +2364,15 @@ fn every_refusal_and_none_hole_is_checked_in_a_tile_that_renders() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-/// Whether a hole reading `expr` takes the declared type `ty`: the
-/// wire's type converts to it. A string converts to no number and to
-/// no `json`, an `i64` only to `f64`, `str`, `bool` and itself, an
-/// `f64` to neither integer nor `json`, and only an `i64` wire is
-/// declared `i64` (the conversions the covering set measured refused).
+/// Whether a hole reading `expr` takes the declared type `ty`
+/// (polytile.md §4.1): a declared `bool` reads the value's truth, of
+/// any type, and any other declared type takes the wire's type where
+/// the catalog converts the one to the other inside a graph, in class
+/// A (`auto_adapter`, type_system.md §3); a narrowing and a parse of
+/// text (class B) are written out in the expression. So a string takes
+/// no number and no `json`, a number no narrower or other-signed
+/// integer, and an `f64` no `json`, whose JSON has no non-finite number
+/// (type_system.md §3.4).
 fn hole_converts(expr: &str, ty: &str) -> bool {
     let wire = if expr == UNSET_STR || expr.starts_with('"') {
         "str"
@@ -2379,13 +2383,10 @@ fn hole_converts(expr: &str, ty: &str) -> bool {
     } else {
         "u64"
     };
-    match (wire, ty) {
-        (_, "i64") => wire == "i64",
-        ("str", t) => !["u64", "f64", "json"].contains(&t),
-        ("i64", t) => t != "u64",
-        ("f64", t) => !["u64", "json"].contains(&t),
-        _ => true,
-    }
+    let port = |t: &str| polydat::ast::PortType::from_keyword(t).expect("a type keyword");
+    ty == "bool"
+        || wire == ty
+        || polydat::compile::assembly::auto_adapter(port(wire), port(ty)).is_some()
 }
 
 /// The superfuzz's space: [`tile_dimensions`] with their values named,
@@ -2429,8 +2430,10 @@ fn tile_space(base: u64) -> super::common::superfuzz::Space {
             )
         })
         .forbid(move |p| {
-            (p.of(strict, ty) == Some((1, 1 + TYPES.iter().position(|t| *t == "json")?)))
-                .then_some("strict mode rejects the implicit adapter into a declared json")
+            (p.of(strict, ty) == Some((1, 1 + TYPES.iter().position(|t| *t == "json")?))).then_some(
+                "strict mode refuses every implicit adapter a declaration needs \
+                     (polytile.md §4.4), and no hole expression's wire is json",
+            )
         })
         .names("delims", DELIMS.iter().map(|(o, c)| format!("{o} {c}")))
         .names("sigil", SIGILS)

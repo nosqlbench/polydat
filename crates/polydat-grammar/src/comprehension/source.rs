@@ -332,6 +332,14 @@ impl Source {
     /// ranges of literals, and intervals reference nothing. A source with
     /// no references is context-free.
     pub fn referenced_names(&self) -> std::collections::BTreeSet<String> {
+        self.names_by(crate::refs::referenced_names)
+    }
+
+    /// [`Self::referenced_names`], each expression's names read by `read`.
+    fn names_by(
+        &self,
+        read: fn(&str) -> std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match self {
             Source::WorkloadParamList { name, .. } => {
@@ -355,10 +363,10 @@ impl Source {
                                 out.insert(operand.to_string());
                                 continue;
                             }
-                            out.extend(crate::refs::referenced_names(operand));
+                            out.extend(read(operand));
                         }
                     }
-                    None => out.extend(crate::refs::referenced_names(expr)),
+                    None => out.extend(read(expr)),
                 }
                 crate::refs::collect_string_interpolation_refs(expr, &mut out);
             }
@@ -378,8 +386,9 @@ impl Source {
     /// leaves are bound, and is read when the source is evaluated. The
     /// cursor form `all(<cursor>)` reads the cursor's extent outputs
     /// ([`cursor_extent_names`]), not a value named after the cursor.
-    /// A projection that is the whole source (`rows.partitions`) reads
-    /// the wire its levels flatten to ([`whole_projection`]), not the
+    /// A projection, the whole source (`rows.partitions`) or inside its
+    /// expression (`p.xs[1..]`), reads the wire its levels flatten to
+    /// ([`whole_projection`], [`crate::refs::source_reads`]), not the
     /// name the projection is taken of.
     pub fn names_read(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
@@ -393,7 +402,7 @@ impl Source {
                 } else if let Some(projection) = whole_projection(expr) {
                     out.insert(projection.wire());
                 } else {
-                    out.extend(self.referenced_names());
+                    out.extend(self.names_by(crate::refs::source_reads));
                 }
             }
             Source::Literal { .. }
@@ -416,9 +425,11 @@ impl Source {
 
     /// The projections a generator expression reads inside itself,
     /// where the source is not one projection whole: `rows.cursor` in
-    /// `subdivide(rows.cursor, 4)`. A source is evaluated from the names
-    /// of its scope, and a projection is a name of that scope only as a
-    /// whole source, so these read nothing; the compile refuses them.
+    /// `subdivide(rows.cursor, 4)`, `p.xs` in `p.xs[1..]`. Each reads the
+    /// wire it flattens to ([`Self::names_read`]): a record's member is a
+    /// wire of the scope like any other, and the compile refuses one of
+    /// a cursor, which a source reads only whole (for_traversal.md
+    /// §3.3).
     pub fn inner_projections(&self) -> Vec<crate::refs::ProjectionRef> {
         let Source::Generator { expr, .. } = self else {
             return Vec::new();

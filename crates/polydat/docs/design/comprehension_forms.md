@@ -346,7 +346,9 @@ membership list (`{k} in [0x1, 2]`) is read by the expression lexer's
 rules (polydat_grammar.md §2.3), so it is the number an expression
 reads: `0x10` is 16, `1K` is 1000, `2Mi` is 2097152, `5m` is the float
 0.005, and `-1` is the `i64` `-1`. A word that is not a number is a
-string in a bare list (`a, b, c`, §3.1.4). A literal the lexer refuses
+string in a bare list (`a, b, c`, §3.1.4); an element with a blank or a
+`#` in it (`a, j in`) is no word, and the text is no bare list but an
+expression, as any other source text is. A literal the lexer refuses
 (`0x` past `u64`, an SI product past `u64`) and a negated integer below
 `i64::MIN` are refused when the source is parsed, never read as words.
 (A token of a double-quoted string comprehension is typed as the
@@ -1681,10 +1683,21 @@ for x in 0.0..1.0 { … }                                               # V8: co
 for [ for a in 0.0..1.0, for a in 2.0..3.0 ] order halton/4 { … }     # V9: union children differ in class: union children must all be discrete; a continuous source was found
 ```
 
-The text form writes no filter over a filter: `where p where q`, and a
-derivation's `where` over a producer that already filters, conjoin
-into one filter (F1, §7.2), so V5's one-layer limit is met by every
-text.
+The text form writes no filter directly over a filter: `where p where
+q`, and a derivation's `where` over a producer that already filters,
+conjoin into one filter (F1, §7.2). A text meets two filter layers in one
+way only: `where p order s1 where q order s2`, where `s2` selects from
+the shape and `s1` is untruncated, reads through the filter `q` and the
+order `s1` under it (§7.4 O1) to `filter(filter(c, p), q)`, which V5
+refuses:
+
+```text
+for k in 1..6, j in 1..6 where {k} > 1 order halton where {j} > 1 order halton { … }   # V4: strategy `Halton` cannot take this input: non-Lex strategy applied to nested filters; write them as one filter, `where p && q` (comprehension_forms.md §5 V5)
+```
+
+A truncated `s1` (`order halton/8 where {j} > 1 order halton`) is an axis
+of its own (O2) and is taken, as is any `s2` that selects from the
+sequence (`lex`, `reverse_lex`, `shuffle`), which reads through nothing.
 
 ### 5.8 Validation modes
 
@@ -5917,9 +5930,17 @@ cursor-declaration `over <element>` syntax are
 algebra sees a plain list-source comprehension, and cursor narrowing
 happens at activation, resolved against the element.
 
+A record's member is read the same way: `k in p.xs` reads the wire
+`p__xs`, and so does `p.xs` inside a source expression (`k in
+p.xs[1..]`), which a cursor's projection may not be
+([The for Construct](for_traversal.md#sec-member-sources)); in a body,
+a member of a record of the scope around it is the body's input of the
+dotted name, `p.xs`, and the source reads that.
+
 A `for` statement's compile refuses a projection its scope has no wire
-for, a name that is not a cursor or a cursor with no such projection,
-and does not leave it to V3. A stream has no scope, so it refuses a
+for, a name that is neither a record nor a cursor, a member the record
+lacks or a cursor with no such projection, and does not leave it to
+V3. A stream has no scope, so it refuses a
 comprehension that reads a projection as it refuses any name of a
 scope, naming the wire the projection reads.
 

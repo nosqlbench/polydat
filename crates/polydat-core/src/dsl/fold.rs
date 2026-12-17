@@ -607,8 +607,22 @@ impl Compiler {
                 read.name.replace("__", ".")
             )));
         }
-        let type_of =
-            |asm: &PolydatAssembler, n: &str| asm.output_type(n).or_else(|| asm.input_type(n));
+        // A name the comprehension reads, by the name the scope has its
+        // wire by: a record member of a scope around this one, which a
+        // whole source reads by its wire (`p__xs`), is the input of its
+        // dotted name here (type_system.md §8.5).
+        let scope_name = |asm: &PolydatAssembler, n: &str| -> Option<String> {
+            let has = |n: &str| asm.output_type(n).is_some() || asm.input_type(n).is_some();
+            if has(n) {
+                return Some(n.to_string());
+            }
+            let dotted = n.replace("__", ".");
+            (dotted != n && asm.input_type(&dotted).is_some()).then_some(dotted)
+        };
+        let type_of = |asm: &PolydatAssembler, n: &str| {
+            let n = scope_name(asm, n)?;
+            asm.output_type(&n).or_else(|| asm.input_type(&n))
+        };
         let statement = format!("fold(for {}, …)", source.to_text());
         self.check_source_projections(&statement, span, comprehension.tree(), &|n| {
             type_of(asm, n).is_some()
@@ -1081,8 +1095,10 @@ impl Compiler {
             if read.bare || reads.iter().any(|(n, _)| *n == read.name) {
                 continue;
             }
-            if let Some(ty) = type_of(asm, &read.name) {
-                wires.push(wire_of(self, &read.name));
+            if let Some(ty) = type_of(asm, &read.name)
+                && let Some(wire) = scope_name(asm, &read.name)
+            {
+                wires.push(wire_of(self, &wire));
                 wire_types.push(ty);
                 reads.push((read.name, ty));
             }

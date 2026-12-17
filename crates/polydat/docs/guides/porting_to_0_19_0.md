@@ -39,11 +39,17 @@ the issue's spelling stays apart.
 
 ### In programs
 
-Nothing that compiled under 0.18.0 stops compiling.
+| Change | Who notices | What to do |
+|---|---|---|
+| A list written with commas takes no empty element and no trailing comma ([polydat_grammar.md](../design/polydat_grammar.md) §1.4): a comprehension's list source with a comma first, doubled or last (`k in [, 5, 6]`, `k in [1,, 2]`, `k in 1, 2,`), which dropped the empty element and read the list as the elements left, and a zip group with a trailing comma (`(a, b) in (xs, ys,)`), are refused with ``the list `[, 5, 6]` has an empty element; a list holds a value between each two commas, and no comma before its first element or after its last (polydat_grammar.md §1.4)``; a trailing comma in a module's parameters or outputs and in a function type's parameters (`m(a: u64,)`, `fn(f64,) -> f64`), which were taken, is refused with ``the parameters of module 'm': the comma at line 1, col 9 is followed by `)`, not another element; …``, and two parameters with no comma between them (`m(a: u64 b: u64)`), which were taken, with ``expected `)`, got `b` ``. A list literal and a call's arguments, refused before, are refused with the same rule named | a program with such a comma | delete the comma, or write the element |
+| A string literal in a `for` header that does not close on its line is refused, ``unterminated string at line 1, col 17: a string in a `for` header closes on the line it opens on (polydat_grammar.md §16.1)``, where inside an open bracket the header ran on through the lines after it, taking in their comments and statements | a program whose `for` header held an unbalanced quote | close the string |
 
 ### In Rust
 
-Nothing that compiled under 0.18.0 stops compiling.
+| Change | Who notices | What to do |
+|---|---|---|
+| `iteration::comprehension::ValidationError` has the variant `PredicateSyntax { predicate, reason }`, a `where` predicate that is no expression (Part 2) | a match that names every variant | handle `PredicateSyntax` |
+| `polydat_grammar::comprehension::spec::SourceParseError` has the variant `EmptyElement(String)`, a list source with an empty element (Part 1, "In programs") | a match that names every variant | handle `EmptyElement` |
 
 ## Part 2: what changes quietly
 
@@ -66,6 +72,14 @@ Nothing that compiled under 0.18.0 stops compiling.
 | Three refusals name what the program wrote: a `shared` record whose starting value reads a coordinate names the member, ``the starting value of shared 'w.level' reads the coordinate …``, where it named the cell `'w__level'`; a refused `fold` body whose function argument was written as an expression (`map: i * 3`) shows the expression where it showed the function made of it, `` `__fold_fn_0(i: i)` ``; and a fold over a stream of records whose element is no name (`for _ as r in samples`) is refused by the clause as written, where the refusal named the member columns `_ as r__a` | a tool or a test that matched the old text | match the new text |
 | The standard library has ten modules more, `any_of`, `all_of`, `any_step`, `all_step` and the six segmenting reducers of Part 3, `welford_segments` to `ewma_segments` (`reducers.polydat`), and the library has the nodes of Part 3. A program's module of one of these names is the one its calls reach, as before; a directory's `any_of.polydat` is now recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
 | A program holding a tile releases its tile program when the last kernel, fork or child that runs it is dropped, on every engine ([polytile.md](../design/polytile.md) §7.1, "Lifetime"): the tile's projection bodies, the body programs built for each engine and their native code went with it, where every compiled render step (the closure tier's, native's, pure native's, and an interpreter cone's) kept one count of the tile program for good, so every tile built on any engine but the interpreter with cones off kept its bodies and their code mapped for the life of the process. The tile superfuzzer's deep tier grew the process's mappings by about 3 a combination until `vm.max_map_count` refused an allocation, about 20,000 combinations in | a long-running host that builds and drops programs with tiles | nothing |
+
+| A projection of a name that is neither a record nor a cursor is refused saying so, ``source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions` ``, where it was ``… `rows` is not a cursor in this scope, so it has no `partitions` projection`` (with ``, and no scope around it declares a cursor `rows` `` in a body, as before); a member the record lacks, `for k in p.ys`, is refused with ``source `p.ys`: `p` has members `xs`, `n`, and no member `ys` ``; and a cursor's projection inside a source expression with ``the projection `rows.cursor` of the cursor `rows` is read inside a source expression; a source reads a cursor's projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name``, where it was ``the projection `rows.cursor` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source …`` | a tool or a test that matched the old text | match the new text |
+| A `for` expression that is a list literal's element is one item of the list, as one that is a call's argument is ([polydat_grammar.md](../design/polydat_grammar.md) §16.1): `[for k in 0..3, 2]` is a list of two, where the capture took `, 2` into the comprehension and refused it; and in both, a comma followed by a zip group, `f(for (a, b) in (xs, ys), (c, d) in (xs, ys), g)`, goes on to the group as a further clause, where it ended the comprehension there | a program that relied on the refusal | nothing |
+| An unbracketed list source is a list of words ([comprehension_forms.md](../design/comprehension_forms.md) §3.1.4): an element with a blank or a `#` in it (`k in a, j in`, `k in a, #for k in b`) makes the text no list but an expression, which the build evaluates or refuses, where it was a list of the elements as strings | a program with such a list | quote the strings, `k in ["a", "j in"]` |
+| The printer writes a tile so it reads back as the same tile: a directive's header that would hold the tile's open delimiter (a union's `[ for …` under the delimiters `[ ` and `]]`) has the blanks inside its brackets dropped, `[for …]`, and a block's `}` after static text that ends in the sigil and `for` or `if` follows it with no blank, which would make a directive of it | a tool that compared printed tiles | nothing |
+| A `where` predicate that is neither a predicate nor, its placeholders bound, an expression (`where ({i} <) && ({i} < 3)`) is refused when the program is built, ``the predicate `({i} <) && ({i} < 3)` is no expression: expected expression, got `)` …``, where a source the build could not evaluate failed each time it opened, ``comprehension filter '…': parse error …`` | a program whose predicate never parsed | write the predicate |
+| A module body that binds a name twice is refused naming the binding, ``module 'r_c' (line 2): its body binds `b` twice, at line 4, col 5 and at line 5, col 5; a name is bound once in a scope``, where it was ``duplicate node name: '__r_c_1_b'``, the node of the inlined body | a tool or a test that matched the old text | match the new text |
+| A superfuzzer run turns on downstream panic reporting (`set_panic_reporting_downstream(true)`) and keeps the panic hook quiet while a combination's check runs, so it prints its plan, a progress line every five seconds, its summary and its violations; a panic that escapes a check is a violation of its combination with the panic's message, where it ended the run | a developer reading a superfuzzer's output | nothing |
 
 ## Part 3: new capabilities
 
@@ -286,6 +300,15 @@ Nothing that compiled under 0.18.0 stops compiling.
   literal, and `for x in rates[1..3]` and `for x in vec_tail(rates, n)`
   cut a source, in a fold, a reducer and a `for` statement alike (Part
   2).
+- **A record's member as a clause source** ([for_traversal.md](../design/for_traversal.md)
+  §3.3, "A record's member as a source"). `for k in rec.xs`, whole, and
+  `rec.xs[1..]` or `vec_tail(rec.xs, 3)` inside a source expression,
+  are list sources like any other list wire, in a `for` statement, a
+  producer, a `fold`'s source and a tile's `@for`, at the top of a
+  program and in a body, on every engine. They were refused, the first
+  as the projection of a cursor (``source `rec.xs`: `rec` is not a cursor
+  in this scope, so it has no `xs` projection``), the second as a
+  projection read inside a source expression (Part 2).
 
 ## Part 4: known issues
 
@@ -315,11 +338,6 @@ Nothing that compiled under 0.18.0 stops compiling.
   or ends streams runs one fiber over a program with no top-level `for`;
   a sweep, `--fibers N` and a traversal are refused with ``--append,
   --close and --end-streams write the streams of one kernel``.
-- **A record member's list is no clause source of its own.**
-  `for k in rec.xs` is refused as the projection of a cursor
-  (`` `rec` is not a cursor in this scope ``), and `rec.xs[1..]` as a
-  projection read inside a source expression; the member's list is read
-  zipped in a fold's source, or bound to a name first (`v := rec.xs`).
 - **`any_of` and `all_of` visit every tuple.** A fold has no early
   exit, so neither stops at the first tuple that decides it; each costs
   the comprehension's length, as every reducer does.

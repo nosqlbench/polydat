@@ -141,7 +141,7 @@ pub fn pp_expr(expr: &Expr) -> String {
         Expr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::ArrayLit(elts, _) => {
-            let parts: Vec<String> = elts.iter().map(pp_expr).collect();
+            let parts: Vec<String> = elts.iter().map(pp_list_item).collect();
             format!("[{}]", parts.join(", "))
         }
         Expr::Call(c) => pp_call(c),
@@ -247,8 +247,30 @@ fn pp_call(c: &CallExpr) -> String {
 
 fn pp_arg(arg: &Arg) -> String {
     match arg {
-        Arg::Positional(e) => pp_expr(e),
-        Arg::Named(name, e) => format!("{}: {}", name, pp_expr(e)),
+        Arg::Positional(e) => pp_list_item(e),
+        Arg::Named(name, e) => format!("{}: {}", name, pp_list_item(e)),
+    }
+}
+
+/// An item of a list, a call's argument or a list literal's element: a
+/// `for` expression whose text the lexer would end early as an item,
+/// at a comma that begins no further clause (a bare list source,
+/// `k in 1, 2`, polydat_grammar.md §16.1), in parentheses, which group
+/// and open no list; every other expression as [`pp_expr`] writes it.
+fn pp_list_item(expr: &Expr) -> String {
+    let Expr::For(source) = expr else {
+        return pp_expr(expr);
+    };
+    let text = source.to_text();
+    let as_item = crate::lexer::lex(&format!("f(for {text}, 0)")).is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .any(|t| matches!(&t.kind, crate::lexer::TokenKind::For(t) if *t == text))
+    });
+    if as_item {
+        pp_expr(expr)
+    } else {
+        format!("({})", pp_expr(expr))
     }
 }
 
@@ -352,6 +374,43 @@ mod tests {
             assert_eq!(pp_file(&ast2), printed, "{item}: {printed}");
             assert!(printed.contains(item), "{item} was lost: {printed}");
         }
+    }
+
+    /// The tile superfuzzer's mutants whose printed form did not parse,
+    /// each the tile as the mutant wrote it: a header that is a union of
+    /// repeated names, whose bracketed form `[ for …` holds the tile's
+    /// open delimiter `[ `; static text `@if` before a block's `}`, which
+    /// a blank before the brace made a directive; and bare lists whose
+    /// elements are no words (`#for k in b`, `j in`), which are no lists
+    /// (comprehension_forms.md §3.1.4) and were printed as lists of
+    /// quoted strings. Each prints to a text that parses to the same
+    /// tile and prints to itself, or is refused as it was written.
+    #[test]
+    fn tile_mutants_print_back_to_what_was_parsed() {
+        let printed_back = [
+            "tile t : text (delims \"[ \" \"]]\", sigil \"%%\", strict) := <<<\n%%for k in a, j in 1..3, k in b, j in 5..7 {a,b,c a,b,c \"key\":  [[[[lit [[shuffle(cycle, size: late_n) | x!]]%%for k in a, j in 1..3, k in b, j in 5..7 {[[shuffle(cycle, size: late_n) | x!]]a,b,c tail  [[[[lit }}a,b,c \"b,c \"key\":  [[[[lit [[shuffle(cycle, size: late_n) | x!]]\n>>>\n",
+            "tile t : csv (delims \"<<\" \">>\", instring) := \"INSERT INTO t plain a,b,c <<shuffle(cycle, size: late_n)!>>@if cond_nan {INSERT INTO t <<shuffle(cycle, size: late_n)!>>@if unset {INSERT INTO t plain café ü 日本 <<shuffle(cycle, size: late_n)!>>} @else {<<shuffle(cycle, size: late_n)!>>INSERT INTO t }} @else {<<shuffle(cycle, size: late_n)!>>@if} cond_bf {INSERT INTO t <<shuffle(cycle, size: late_n)!>>} @else {<<shuffle(cycle, size: late_n)!>>INSERT INTO t }INSERT INTO t x=1; 50% off }\"\n",
+            "tile t : json (delims \"$(\" \")\", strict, instring) := { \"s0\": \"a,b,c \", \"h1\": $(if x > 1 { 1 } else { 2 }: f64 | .3!), \"d2\": [ @for [ for k in a, #for k in b ] { { \"d0\": [ @for [ for k in a, for k in b ] { { \"s0\": \"a,b,c a,b,c INSERT INTO t \", \"h1\": $(if x > 1 { 1 } else { 2 }: f64 | .3!) } } ], \"s1\": \"a,b,c 50% off \", \"h2\": $(if x > 1 { 1 } else { 2 }: f64 | .3!) } } ] }\n",
+            "tile t : json (delims \"{{\" \"}}\", sigil \"::\", strict, instring) := { ::for k in a, j in, j in b {plain café ü 日本 {{limit: bool | .2!}}}plain plain {{limit: bool | .2!}} }\n",
+        ];
+        for src in printed_back {
+            let Ok(first) = lexer::lex(src).and_then(parser::parse) else {
+                continue;
+            };
+            let printed = pp_file(&first);
+            let again = lexer::lex(&printed)
+                .and_then(parser::parse)
+                .unwrap_or_else(|e| panic!("{e}\n  source:\n{src}\n  printed:\n{printed}"));
+            assert_eq!(pp_file(&again), printed, "{src}");
+            assert_eq!(again.statements.len(), first.statements.len(), "{printed}");
+        }
+        // The union's header is written with its brackets tight, so the
+        // delimiter `[ ` is in no header.
+        let printed = pp_file(&parse(printed_back[0]));
+        assert!(
+            printed.contains("%%for [for k in a, j in 1..3, for k in b, j in 5..7] {"),
+            "{printed}"
+        );
     }
 
     /// A `for` expression that is an operand is printed in parentheses,

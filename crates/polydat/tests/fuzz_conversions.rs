@@ -50,9 +50,10 @@
 //!   host first writes it. What the chain reads over the input must
 //!   be what it reads over the wire, on every engine. The
 //!   combinations are the covering set of `common::superfuzz`: every
-//!   pair of an anchor, a tail length and an entry, the pairs of an
-//!   anchor no input reads with an entry over an input excluded
-//!   ([`read_over_an_input`]), and a neighbour of each sole cover.
+//!   pair of an anchor, a tail length and an entry, each made effective
+//!   (a value read over the input agrees with the wire's), with the
+//!   seeds of [`text_seeds`] giving every source type the shapes its
+//!   conversions read, and a neighbour of each sole cover.
 //!   `SUPERFUZZ_MODE=deep` adds random combinations after it, and
 //!   `SUPERFUZZ_FOCUS=entry=<n>` or `conversion=<node>` runs one value
 //!   against the covering set of the rest. `SUPERFUZZ_SEEDS` is the number
@@ -121,21 +122,72 @@ impl Step {
     }
 }
 
-/// The seeds of the types the table reaches from `u64` only through text
-/// that no number is: a list of strings parses from a JSON array of
-/// strings, which neither the text nor the JSON of a number is, so the
-/// table's path from `u64` makes no value of one. Its chain starts from
-/// an array written around the number's text instead, with an empty
-/// string and one that needs escaping beside it, and the conversions out
-/// of it are fuzzed from there.
+/// The seeds of the types whose values the table's path from `u64` does
+/// not make, or makes of one shape only, so that the conversions out of
+/// them, and out of the lists they parse to, read values.
+///
+/// - **Text.** The text of a number parses to a number and to nothing
+///   else: no list, JSON array, bytes or truth. So the text a chain
+///   starts from is, by the input, the number's own text, a JSON array
+///   of numbers, one of strings, one of truths, hex, a quoted hex
+///   string and `true`:
+///   every shape a parse out of `str` takes (type_system.md §3, "Str →
+///   X parsers").
+/// - **JSON**, that text parsed: a number, an array of numbers or of
+///   strings, a string of hex, a boolean, each the shape one extractor
+///   out of `json` takes ("Json → X extractors").
+/// - **Bytes**: one, two, four, eight and sixteen of them, by the
+///   input, the length of each scalar a decode out of `bytes` makes
+///   ("Bytes → X parsers"), where the bytes of a `u64` are eight.
+/// - **A list of strings**, which neither the text nor the JSON of a
+///   number is: an array written around the number's text, with an
+///   empty string and one that needs escaping beside it.
+///
+/// - **A list of truths**, made per cycle by a list literal, at every
+///   input: the text holds an array of truths at one input in seven,
+///   too few of the inputs a combination reads for every entry.
+///
+/// The lists of numbers are reached from this text, by the table's
+/// parses.
 fn text_seeds() -> Vec<(PortType, Step)> {
-    vec![(
-        PortType::VecStr,
-        Step {
-            node: r#"str_to_vec_str(printf("[\"{}\", \"\", \"q\\\"é\"]", $prev))"#.into(),
-            converts: false,
-        },
-    )]
+    const TEXT: &str = r#"[printf("[{}, 2, 3]", mod($prev, 100)), printf("{}", $prev), "7f00", "\"7f00\"", "true", printf("[\"{}\", \"b\"]", $prev), "[true, false, true]"][mod($prev, 7)]"#;
+    vec![
+        (
+            PortType::Str,
+            Step {
+                node: TEXT.into(),
+                converts: false,
+            },
+        ),
+        (
+            PortType::Json,
+            Step {
+                node: format!("__str_to_json({TEXT})"),
+                converts: false,
+            },
+        ),
+        (
+            PortType::Bytes,
+            Step {
+                node: r#"__str_to_bytes(["01", "0100", "01000000", "0100000000000000", "01000000000000000000000000000000"][mod($prev, 5)])"#.into(),
+                converts: false,
+            },
+        ),
+        (
+            PortType::VecBool,
+            Step {
+                node: "[mod($prev, 2) == 0, true, false]".into(),
+                converts: false,
+            },
+        ),
+        (
+            PortType::VecStr,
+            Step {
+                node: r#"str_to_vec_str(printf("[\"{}\", \"\", \"q\\\"é\"]", $prev))"#.into(),
+                converts: false,
+            },
+        ),
+    ]
 }
 
 impl From<&Conversion> for Step {
@@ -982,19 +1034,6 @@ converter_shards!(
     a_converter_agrees_with_to_port_5 = 5,
 );
 
-/// Whether a conversion `from -> to` anchors a chain whose value an
-/// entry other than the computed wire reads over the input `d`: as
-/// measured by the covering set, none out of a list or JSON (but JSON
-/// into text), into a list from a string, or out of bytes into
-/// anything but text and JSON ever does, under any tail or entry.
-fn read_over_an_input((from, to): (PortType, PortType)) -> bool {
-    let list = |t: PortType| format!("{t:?}").starts_with("Vec");
-    !(list(from)
-        || (from == PortType::Json && to != PortType::Str)
-        || (from == PortType::Str && list(to))
-        || (from == PortType::Bytes && to != PortType::Str && to != PortType::Json))
-}
-
 /// The longest walk, in conversions, the superfuzz takes past the
 /// anchor; the chain pass above takes two to six steps in all.
 const SUPERFUZZ_MAX_TAIL: usize = 5;
@@ -1028,7 +1067,6 @@ fn conversion_superfuzz() {
         anchors.len(),
         table.len()
     );
-    let types: Vec<(PortType, PortType)> = anchors.iter().map(|c| (c.from, c.to)).collect();
     // Every anchor, tail length and entry is valid beside every other.
     // The three are all the dimensions there are, so covering them three
     // ways would be the whole product (24,732 combinations, about 23
@@ -1049,15 +1087,6 @@ fn conversion_superfuzz() {
             .map(|c| format!("{} {:?} -> {:?}", c.node, c.from, c.to)),
     )
     .names("entry", ENTRIES)
-    .exclude(move |p| match p.of(0, 2) {
-        Some((anchor, entry)) if entry != 0 && entry != 5 && !read_over_an_input(types[anchor]) => {
-            Some(
-                "an anchor out of a list or JSON, into a list from a string, or out of bytes \
-                 into anything but text reads no value over an input",
-            )
-        }
-        _ => None,
-    })
     .seeded(base);
     superfuzz::cover(space, |c| {
         let v = &c.values;

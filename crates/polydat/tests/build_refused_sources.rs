@@ -296,3 +296,55 @@ fn a_source_over_a_missing_dataset_is_refused_at_build_in_every_form() {
         }
     }
 }
+
+/// Each engine's refusal of `src`, which must build on none.
+fn refusals(src: &str) -> Vec<(Engine, String)> {
+    [
+        Engine::Interpreter(JitMode::Off),
+        Engine::Closures(Provenance::Auto),
+    ]
+    .into_iter()
+    .map(
+        |engine| match polydat::dsl::compile(src, &CompileOptions::default().engine(engine)) {
+            Ok(_) => panic!("{engine}: built\n{src}"),
+            Err(e) => (engine, e.to_string()),
+        },
+    )
+    .collect()
+}
+
+/// A `where` predicate that is no expression however its placeholders
+/// are bound is refused when the program is built, though its source
+/// reads a value the build does not know, rather than each time the
+/// fold opens it.
+#[test]
+fn a_predicate_that_is_no_expression_is_refused_at_build() {
+    let src = "input cycle: u64\nextern fo_n: u64 = 3\n\
+               s := sum_of(for i in 0..{fo_n} where ({i} <) && ({i} < 3), map: to_f64(_))\n";
+    for (engine, got) in refusals(src) {
+        assert!(
+            got.ends_with(
+                "`for i in 0..{fo_n} where ({i} <) && ({i} < 3)` at line 3, col 13: the predicate \
+                 `({i} <) && ({i} < 3)` is no expression: expected expression, got `)` at line 1, \
+                 col 15"
+            ),
+            "{engine}: {got}"
+        );
+    }
+}
+
+/// A module body that binds a name twice is refused naming the binding
+/// as the body writes it, not the node its inlined body lowers it to.
+#[test]
+fn a_module_body_that_binds_a_name_twice_is_refused_by_the_name() {
+    let src = "input cycle: u64\nr_c() -> (a: u64, b: u64) := {\n    a := 1\n    b := 1\n    \
+               b := 3\n}\nv := r_c().a\n";
+    for (engine, got) in refusals(src) {
+        assert_eq!(
+            got,
+            "module 'r_c' (line 2): its body binds `b` twice, at line 4, col 5 and at line 5, \
+             col 5; a name is bound once in a scope",
+            "{engine}"
+        );
+    }
+}

@@ -998,8 +998,89 @@ pub(super) fn outer_dotted_reads(
     visit_body_exprs(&f.body, &mut |e| {
         super::refs::collect_projection_refs(e, &mut read)
     });
+    body_source_projections(&f.body, &mut read);
     read.retain(|r| !declared.contains(&r.base));
     read
+}
+
+/// The projections the comprehensions of `body` read in their sources,
+/// whole (`k in p.xs`) and inside a source's expression (`p.xs[1..]`),
+/// at any depth: a nested `for` statement's source and those of its
+/// body, a `for` expression's (a producer, a `fold`'s source) wherever
+/// an expression holds one, and a tile's `@for`.
+fn body_source_projections(body: &[Statement], out: &mut Vec<ProjectionRef>) {
+    // Each at the source it is written in, which the comprehension's
+    // text does not place.
+    fn of_source(source: &ForSource, out: &mut Vec<ProjectionRef>) {
+        if let ForSourceKind::Comprehension(c) = &source.kind {
+            out.extend(
+                c.source_projections()
+                    .into_iter()
+                    .chain(c.inner_projections())
+                    .map(|p| ProjectionRef {
+                        span: source.span,
+                        ..p
+                    }),
+            );
+        }
+    }
+    fn of_expr(e: &Expr, out: &mut Vec<ProjectionRef>) {
+        match e {
+            Expr::For(source) => of_source(source, out),
+            Expr::Call(call) => {
+                for arg in &call.args {
+                    let (Arg::Positional(e) | Arg::Named(_, e)) = arg;
+                    of_expr(e, out);
+                }
+            }
+            Expr::BinOp(l, _, r) => {
+                of_expr(l, out);
+                of_expr(r, out);
+            }
+            Expr::UnaryNeg(e, _)
+            | Expr::UnaryBitNot(e, _)
+            | Expr::Cast(e, _, _)
+            | Expr::Member { base: e, .. } => of_expr(e, out),
+            Expr::ArrayLit(items, _) => items.iter().for_each(|e| of_expr(e, out)),
+            _ => {}
+        }
+    }
+    fn of_pieces(pieces: &[super::ast::TilePiece], out: &mut Vec<ProjectionRef>) {
+        use super::ast::TilePiece;
+        for piece in pieces {
+            match piece {
+                TilePiece::Static(_) => {}
+                TilePiece::Hole(h) => of_expr(&h.expr, out),
+                TilePiece::Projection { source, body, .. } => {
+                    of_source(source, out);
+                    of_pieces(body, out);
+                }
+                TilePiece::Branch {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    of_expr(cond, out);
+                    of_pieces(then, out);
+                    if let Some(o) = otherwise {
+                        of_pieces(o, out);
+                    }
+                }
+            }
+        }
+    }
+    for stmt in body {
+        match stmt {
+            Statement::Binding(b) => of_expr(&b.value, out),
+            Statement::Tile(t) => of_pieces(&t.pieces, out),
+            Statement::For(f) => {
+                of_source(&f.source, out);
+                body_source_projections(&f.body, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Names a body declares itself, so they are not cascaded from the

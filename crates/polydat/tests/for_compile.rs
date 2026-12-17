@@ -316,16 +316,16 @@ fn a_projection_with_no_wire_is_a_compile_error() {
     for (src, want) in [
         (
             "input cycle: u64\nfor p in rows.partitions {\n    z := p\n}\n",
-            "`for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "`for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         // A nested source is refused in the body it is written in.
         (
             "input cycle: u64\nfor k in 1,2 {\n    for p in rows.partitions {\n        z := p\n    }\n}\n",
-            "source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "input cycle: u64\nfor k in 1,2 {\n    n := partition_count(rows.partitions)\n}\n",
-            "`rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "`rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "input cycle: u64\ncursor rows = until_elapsed(10, 5)\nn := partition_count(rows.partitions)\n",
@@ -382,7 +382,7 @@ z := sweep(cycle)
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection"),
+        err.contains("source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`"),
         "{err}"
     );
 }

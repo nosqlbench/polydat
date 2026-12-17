@@ -244,6 +244,17 @@ pub enum ValidationError {
         /// The evaluator's message.
         message: String,
     },
+    /// A `where` predicate that is neither a predicate of the
+    /// predicate grammar nor, its placeholders read as values, an
+    /// expression of the language (comprehension_forms.md §3.2): it has
+    /// no meaning whatever its names are bound to, so it is refused when
+    /// the comprehension is built rather than each time it is evaluated.
+    PredicateSyntax {
+        /// The predicate as written.
+        predicate: String,
+        /// The expression parser's refusal of it.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ValidationError {
@@ -302,6 +313,9 @@ impl std::fmt::Display for ValidationError {
             }
             Self::SourceFailed { name, message } => {
                 write!(f, "clause '{name}' cannot be evaluated: {message}")
+            }
+            Self::PredicateSyntax { predicate, reason } => {
+                write!(f, "the predicate `{predicate}` is no expression: {reason}")
             }
         }
     }
@@ -958,6 +972,26 @@ fn visit_filter(predicate: &str, report: &mut ValidationReport) -> Result<(), Va
     // predicates: the literal texts "true" and "false" are the
     // bug-shaped cases this check recognizes.
     let trimmed = predicate.trim();
+    // A predicate the predicate grammar does not take is evaluated as
+    // an expression of the language once its placeholders are bound
+    // (comprehension_forms.md §3.2); one that is no expression however
+    // they are bound is refused here.
+    if polydat_grammar::comprehension::predicate::parse_predicate(trimmed).is_err() {
+        let reason =
+            crate::kernel::interp::bind_operands(trimmed, |_| Some(crate::ast::Value::U64(0)))
+                .map_err(|e| e.to_string())
+                .and_then(|bound| {
+                    polydat_grammar::lexer::lex(&bound.text)
+                        .and_then(polydat_grammar::parser::parse_expression)
+                        .map(|_| ())
+                });
+        if let Err(reason) = reason {
+            return Err(ValidationError::PredicateSyntax {
+                predicate: trimmed.to_string(),
+                reason,
+            });
+        }
+    }
     if trimmed.eq_ignore_ascii_case("true") {
         report.warnings.push(ValidationWarning::TriviallyTrueFilter);
     } else if trimmed.eq_ignore_ascii_case("false") {

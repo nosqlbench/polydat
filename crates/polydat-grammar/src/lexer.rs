@@ -964,19 +964,47 @@ fn lex_placed(source: &str, at: &dyn Fn(usize, usize) -> Span) -> Result<Vec<Tok
                 }
                 "for" => {
                     // A comprehension written as an argument of a call,
-                    // or as a parameter's type, is one item of a list:
-                    // it ends at a comma that begins no further clause.
+                    // as a list literal's element, or as a parameter's
+                    // type, is one item of a list: it ends at a comma
+                    // that begins no further clause.
                     let open = tokens.iter().fold(0i64, |depth, t| match t.kind {
-                        TokenKind::LParen => depth + 1,
-                        TokenKind::RParen => depth - 1,
+                        TokenKind::LParen | TokenKind::LBracket => depth + 1,
+                        TokenKind::RParen | TokenKind::RBracket => depth - 1,
                         _ => depth,
                     });
+                    // A `(` that groups, `(for k in 1, 2) / 6`, opens
+                    // no list: only a call's does, after its name.
+                    let before = tokens.len().checked_sub(2).map(|i| &tokens[i].kind);
                     let in_list = open > 0
-                        && matches!(
-                            tokens.last().map(|t| &t.kind),
-                            Some(TokenKind::LParen | TokenKind::Comma | TokenKind::Colon)
-                        );
-                    let (text, consumed) = capture_for_text(&chars, pos, in_list);
+                        && match tokens.last().map(|t| &t.kind) {
+                            Some(TokenKind::LParen) => {
+                                matches!(before, Some(TokenKind::Ident(_)))
+                            }
+                            Some(TokenKind::LBracket | TokenKind::Comma | TokenKind::Colon) => true,
+                            _ => false,
+                        };
+                    // A string that does not close on its line is refused
+                    // where it opens: the header would otherwise run on
+                    // through the lines after it, inside an open bracket.
+                    let (text, consumed) = match capture_for_text(&chars, pos, in_list) {
+                        Ok(captured) => captured,
+                        Err(quote) => {
+                            let (mut l, mut c) = (line, col);
+                            for ch in &chars[pos..quote] {
+                                if *ch == '\n' {
+                                    l += 1;
+                                    c = 1;
+                                } else {
+                                    c += 1;
+                                }
+                            }
+                            return Err(format!(
+                                "unterminated string at {}: a string in a `for` header closes on \
+                                 the line it opens on (polydat_grammar.md §16.1)",
+                                at(l, c)
+                            ));
+                        }
+                    };
                     // A bracketed union runs across lines: the position keeps
                     // counting them.
                     for c in &chars[pos..pos + consumed] {
@@ -1164,7 +1192,11 @@ fn dedent_block(text: &str) -> String {
 /// `//` or `#` comment. String literals are skipped whole so braces and
 /// commas inside them do not count. Returns the trimmed text and the
 /// number of chars consumed; the `{`, the closer and the newline are
-/// left for the main loop.
+/// left for the main loop. A string literal closes on the line it opens
+/// on: one that meets the end of its line or of the text unclosed is
+/// refused with the offset of its opening quote, since inside a bracket
+/// the capture would otherwise run on through the lines after it
+/// (polydat_grammar.md §16.1).
 ///
 /// `in_list` says the comprehension is one item of a list, a call's
 /// argument (`fold(for i in 0..{n}, step, 0.0)`) or a parameter's type
@@ -1173,7 +1205,7 @@ fn dedent_block(text: &str) -> String {
 /// for the main loop. A list source in such a comprehension is written
 /// in brackets, `k in [1, 2, 3]`, since its bare form's commas would
 /// end it.
-fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> (String, usize) {
+fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> Result<(String, usize), usize> {
     let mut pos = start;
     let mut depth = 0usize;
     let mut text = String::new();
@@ -1214,10 +1246,11 @@ fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> (String, usi
             }
             '"' | '\'' => {
                 let quote = c;
+                let opened = pos;
                 text.push(c);
                 pos += 1;
                 while pos < chars.len() && chars[pos] != quote && chars[pos] != '\n' {
-                    if chars[pos] == '\\' && pos + 1 < chars.len() {
+                    if chars[pos] == '\\' && pos + 1 < chars.len() && chars[pos + 1] != '\n' {
                         text.push(chars[pos]);
                         pos += 1;
                     }
@@ -1227,6 +1260,8 @@ fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> (String, usi
                 if pos < chars.len() && chars[pos] == quote {
                     text.push(quote);
                     pos += 1;
+                } else {
+                    return Err(opened);
                 }
                 continue;
             }
@@ -1242,7 +1277,7 @@ fn capture_for_text(chars: &[char], start: usize, in_list: bool) -> (String, usi
         text.push(c);
         pos += 1;
     }
-    (text.trim().to_string(), pos - start)
+    Ok((text.trim().to_string(), pos - start))
 }
 
 /// Whether a comprehension clause, `name in …`, begins at `at`, after
@@ -1257,15 +1292,35 @@ fn begins_clause(chars: &[char], at: usize) -> bool {
         }
     };
     skip(&mut pos);
-    let start = pos;
-    while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+    let name = |pos: &mut usize| {
+        let start = *pos;
+        while *pos < chars.len() && (chars[*pos].is_ascii_alphanumeric() || chars[*pos] == '_') {
+            *pos += 1;
+        }
+        *pos > start && !chars[start].is_ascii_digit()
+    };
+    if chars.get(pos) == Some(&'(') {
+        // A zip group's names, `(a, b) in …`.
         pos += 1;
-    }
-    if pos == start || chars[start].is_ascii_digit() || pos >= chars.len() {
-        return false;
-    }
-    if !chars[pos].is_whitespace() {
-        return false;
+        loop {
+            skip(&mut pos);
+            if !name(&mut pos) {
+                return false;
+            }
+            skip(&mut pos);
+            match chars.get(pos) {
+                Some(',') => pos += 1,
+                Some(')') => {
+                    pos += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+    } else {
+        if !name(&mut pos) || pos >= chars.len() || !chars[pos].is_whitespace() {
+            return false;
+        }
     }
     skip(&mut pos);
     chars.get(pos) == Some(&'i')

@@ -29,9 +29,12 @@
 //!   name, alias and position, every stdlib reducer (`sum_of`,
 //!   `mean_of`, `variance_of`, `count_of`, `min_of`, `max_of`,
 //!   `ewma_of`, `any_of`, `all_of`, Welford's and Kahan's steps), a
-//!   module parameter of the comprehension type `for`, and folds over
+//!   module parameter of the comprehension type `for`, folds over
 //!   zipped list wires, a record's members and a list literal beside
-//!   them;
+//!   them, and a fold and the reducers, over a `for` ending in a
+//!   `where` or an order, as the operand of a binary and a unary
+//!   operator, under a cast and a member access, as a call's argument
+//!   and as a list's element, each against its value written out;
 //! - [`STREAMS`]: stream inputs (`extern x: stream(T, keep: N)`, of
 //!   one value and of records), which the harness appends to before
 //!   each cycle's reads, and the folds over them (carried_folds.md
@@ -494,6 +497,35 @@ const FOLDS: &[Form] = &[
          fo_zt := count_of(for (a, b) in zip_truncate(fo_l, 0..{fo_n}), map: fo_zm)\n",
         "fo_z := to_f64(@X@ * 4 + 28)\nfo_zq := true\nfo_zt := min(3, @N@)\n",
         &["fo_z", "fo_zq", "fo_zt"],
+    ),
+    // A fold and the reducers as operands, each over a `for` whose text
+    // ends in a `where` or an order the rest of the expression follows:
+    // the printer writes each so it parses back to the same tree.
+    inlined(
+        "a reducer as the operand of a binary and a unary operator",
+        "fo_ob := count_of(for i in 0..{fo_n} order lex/2, map: fo_sample) * 10 + @X@\n\
+         fo_ou := -sum_of(for i in 0..{fo_n} where {i} < 3, map: to_f64(_))\n\
+         fo_on := !all_of(for i in 0..{fo_n} order lex/4, map: u64_lt(_, 3))\n",
+        "fo_ob := min(@N@, 2) * 10 + @X@\n\
+         fo_ou := -to_f64(min(@N@, 3) * (min(@N@, 3) - 1) / 2)\n\
+         fo_on := @N@ > 3\n",
+        &["fo_ob", "fo_ou", "fo_on"],
+    ),
+    inlined(
+        "a reducer under a cast, and a fold under a member access",
+        "fo_oc := count_of(for i in 0..{fo_n} order lex/3, map: fo_sample) as f64\n\
+         fo_om := fold(for i in 0..{fo_n} order lex/3, kahan_step, kahan(0.0, 0.0), map: to_f64(_)).sum\n",
+        "fo_oc := (min(@N@, 3)) as f64\n\
+         fo_om := to_f64(min(@N@, 3) * (min(@N@, 3) - 1) / 2)\n",
+        &["fo_oc", "fo_om"],
+    ),
+    inlined(
+        "a reducer as a call's argument and as a list's element",
+        "fo_oa := max(sum_of(for i in 0..{fo_n} where {i} > 0, map: to_f64(_)), 0.5)\n\
+         fo_ol := [count_of(for i in 0..{fo_n} order lex/2, map: fo_sample), @X@, 4]\n",
+        "fo_oa := max(to_f64(@N@ * (@N@ - 1) / 2), 0.5)\n\
+         fo_ol := [min(@N@, 2), @X@, 4]\n",
+        &["fo_oa", "fo_ol"],
     ),
     form(
         "a module parameter of the comprehension type `for`",

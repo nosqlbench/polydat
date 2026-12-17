@@ -483,9 +483,9 @@ its wire has, because a projection is of a declaration the scope has
 or does not have, and the error says which:
 
 ```text
-`for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection
+`for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`
 `for p in rows.parts` at line 3, col 1: source `rows.parts`: cursor `rows` has no projection `parts`; its projections are `ordinal`, `partitions`, `cursor`, and `cursor` has the fields `idx`, `partition_count`, `start_pct`, `end_pct`, `start_ordinal` and `end_ordinal`
-`rows.partitions` at line 2, col 6: `rows` is not a cursor in this scope, so it has no `partitions` projection
+`rows.partitions` at line 2, col 6: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`
 ```
 
 Inside a body, a projection of a cursor the body does not declare is
@@ -497,16 +497,37 @@ the same way, through the same cascade
 
 ```text
 `q.bogus` at line 5, col 12: cursor `q` of the scope `for x in 0..3` at line 4, col 1 opens in has no projection `bogus`; its projections are `ordinal`, `partitions`; a cursor declared `over` a partition also has `cursor`
-`r.ordinal` at line 3, col 12: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`
+`r.ordinal` at line 3, col 12: `r` is neither a record nor a cursor in this scope, so it has no `ordinal`, and no scope around it declares a cursor `r`
 ```
 
-A source reads a projection only as the whole source. One inside a
-source expression, `p in subdivide(rows.cursor, 2)`, is refused with a
-message that says to bind it to a name first (`c := rows.cursor`) and
-read the name:
+A source reads a cursor's projection only as the whole source. One
+inside a source expression, `p in subdivide(rows.cursor, 2)`, is refused
+with a message that says to bind it to a name first (`c := rows.cursor`)
+and read the name:
 
 ```text
-for p in subdivide(rows.cursor, 2) {    # `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name
+for p in subdivide(rows.cursor, 2) {    # `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` of the cursor `rows` is read inside a source expression; a source reads a cursor's projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name
+```
+
+<a id="sec-member-sources"></a>
+**A record's member as a source.** A record's member is a wire of the
+scope like any other (type_system.md §8.1), and a list-valued one is a
+list source like any other list wire: `k in p.xs`, whole, and
+`k in p.xs[1..]` or `k in vec_tail(p.xs, 3)`, inside a source
+expression, in a `for` statement, a producer, a `fold`'s source and a
+tile's `@for`, at the top of a program and in a body, where a member of
+a record of the scope around the body reaches it under its dotted name
+(type_system.md §8.5). The source reads the member's wire (`p__xs`) and
+is typed as the row of one name in §3.3 says; a scalar member yields
+itself, as a scalar wire does. The refusals of a member source say what
+the base is:
+
+```text
+`for k in q.xs` at line 7, col 1: source `q.xs`: `q` is neither a record nor a cursor in this scope, so it has no `xs`
+`for k in p.ys` at line 7, col 1: source `p.ys`: `p` has members `xs`, `n`, and no member `ys`
+`for k in p.ys[1..]` at line 7, col 1: `p.ys`: `p` has members `xs`, `n`, and no member `ys`
+`for k in p.n.z` at line 7, col 1: source `p.n.z`: `p.n` is a u64, not a record, so it has no member `z`
+`for k in p.inner` at line 7, col 1: source `p.inner`: `p.inner` is a record, with members `a`, `b`, and a source reads a list or one value; read one of its members, such as `p.inner.a`
 ```
 
 ### 3.4 Cursors and cycles inside a traversal
@@ -1073,10 +1094,10 @@ accepted:
 
 - a body that declares an `input` other than `cycle`;
 - a projection the scope has no wire for, as a source or in an
-  expression: one of a name that is not a cursor, `partitions` of an
+  expression: one of a name that is neither a record nor a cursor, `partitions` of an
   extending cursor, or a field the cursor does not have
   ([§3.3](#sec-projection-sources));
-- a projection read inside a source expression rather than as the whole
+- a cursor's projection read inside a source expression rather than as the whole
   source;
 - `over` naming a wire whose type at compile time is neither a string,
   which is read as a spec, nor an extension value, which carries a

@@ -304,7 +304,7 @@ fn a_projection_of_no_cursor_or_one_it_lacks_is_refused() {
         let parent = compile(CURSOR_PARENT, engine);
         assert_eq!(
             refusal(build(parent.as_ref(), "p := r.ordinal\n")),
-            "compile error: `r.ordinal` at line 1, col 6: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`",
+            "compile error: `r.ordinal` at line 1, col 6: `r` is neither a record nor a cursor in this scope, so it has no `ordinal`, and no scope around it declares a cursor `r`",
             "{engine}"
         );
         assert_eq!(
@@ -344,7 +344,7 @@ fn a_for_body_names_the_scope_of_an_enclosing_cursor() {
         .to_string();
     assert!(
         err.ends_with(
-            "`r.ordinal` at line 3, col 12: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`"
+            "`r.ordinal` at line 3, col 12: `r` is neither a record nor a cursor in this scope, so it has no `ordinal`, and no scope around it declares a cursor `r`"
         ),
         "{err}"
     );

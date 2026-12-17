@@ -195,6 +195,8 @@ mod predicate_analyzer_soundness;
 mod program_identity;
 #[path = "range_bounds.rs"]
 mod range_bounds;
+#[path = "record_member_sources.rs"]
+mod record_member_sources;
 #[path = "records.rs"]
 mod records;
 #[path = "register_coordinates.rs"]

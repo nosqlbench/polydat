@@ -183,7 +183,16 @@ fn read_name(
     name: &str,
     unbound: impl FnOnce() -> String,
 ) -> Result<Value, SpecError> {
-    match kernel.lookup(name) {
+    read_found(kernel.lookup(name), name, unbound)
+}
+
+/// [`read_name`] of what a lookup of `name` found.
+fn read_found(
+    found: Option<Value>,
+    name: &str,
+    unbound: impl FnOnce() -> String,
+) -> Result<Value, SpecError> {
+    match found {
         Some(Value::None) => Err(SpecError::ReadsNone {
             reads: vec![NoneRead::BoundNone(name.to_string())],
             message: format!("`{name}` is None"),
@@ -716,8 +725,27 @@ fn eval_expr(text: &str, env: &Env<'_>) -> Result<Value, SpecError> {
         .collect();
     // A bare name is a reference (§3.1.4), in an expression as alone:
     // `0..(b + 1)` reads `b` as `0..({b} + 1)` does.
+    // A member path, `p.xs[1..]`, reads the wire its levels flatten to,
+    // `p__xs`, which the scope holds under that name or, a member of a
+    // record of a scope around it, under the dotted one (type_system.md
+    // §8.5); the expression's program reads it as that wire.
     for name in bare_names(t) {
-        match env.scope.lookup(name) {
+        let found = if name.contains('.') {
+            let wire = name.replace('.', "__");
+            match env.scope.lookup(&wire).or_else(|| env.scope.lookup(name)) {
+                Some(Value::None) => Some(Value::None),
+                Some(value) => {
+                    if !operands.iter().any(|(n, _)| *n == wire) {
+                        operands.push((wire, value));
+                    }
+                    continue;
+                }
+                None => None,
+            }
+        } else {
+            env.scope.lookup(name)
+        };
+        match found {
             Some(Value::None) => {
                 return Err(SpecError::ReadsNone {
                     reads: vec![NoneRead::BoundNone(name.to_string())],
@@ -741,9 +769,10 @@ fn eval_expr(text: &str, env: &Env<'_>) -> Result<Value, SpecError> {
 /// The bare names the expression `text` reads, each once, in order: the
 /// identifiers outside its strings that are no callee (`f` in `f(x)`), no
 /// named argument's name (`size` in `size: n`), no cast's `as` or type,
-/// no keyword literal, no part of a number (`1K`, `0x10`) or of a member
-/// path after its first level, and no bound operand (`__operand_0`).
-/// A byte scan, with no expression parsed, since an expression of a
+/// no keyword literal, no part of a number (`1K`, `0x10`), and no bound
+/// operand (`__operand_0`). A member path is one name with its levels,
+/// `p.xs` or `p.a.b`, which reads the wire the levels flatten to
+/// ([`eval_expr`]). A byte scan, with no expression parsed, since an expression of a
 /// source is evaluated on every evaluation of the source.
 fn bare_names(text: &str) -> Vec<&str> {
     use crate::kernel::interp::OPERAND_PREFIX;
@@ -773,7 +802,20 @@ fn bare_names(text: &str) -> Vec<&str> {
         while i < bytes.len() && ident(bytes[i]) {
             i += 1;
         }
-        let word = &text[start..i];
+        let word_end = i;
+        // A member path, `p.xs` or `p.a.b`, is read whole: its levels
+        // after the first name a member, never a name of their own.
+        while i + 1 < bytes.len()
+            && bytes[i] == b'.'
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            i += 1;
+            while i < bytes.len() && ident(bytes[i]) {
+                i += 1;
+            }
+        }
+        let word = &text[start..word_end];
+        let path = &text[start..i];
         let joined = start > 0 && (ident(bytes[start - 1]) || bytes[start - 1] == b'.');
         let next = text[i..].trim_start().as_bytes();
         let callee_or_key = next.first() == Some(&b'(')
@@ -785,11 +827,11 @@ fn bare_names(text: &str) -> Vec<&str> {
             || callee_or_key
             || matches!(word, "as" | "true" | "false")
             || word.starts_with(OPERAND_PREFIX)
-            || out.contains(&word)
+            || out.contains(&path)
         {
             continue;
         }
-        out.push(word);
+        out.push(path);
     }
     out
 }
@@ -2509,10 +2551,21 @@ fn try_eval_projection(
         return Ok(Some(vec![placeholder_partition()]));
     }
     let dotted = projection.dotted();
-    let value = read_name(kernel, &wire, || {
+    // A record's member reaches a body under the name its scope reports
+    // it by, the dotted one (type_system.md §8.5), where a cursor's
+    // projection keeps its wire's name: the wire is read first, and the
+    // dotted name where the scope has no wire of that name.
+    let (name, found) = match kernel.lookup(&wire) {
+        Some(value) => (wire.as_str(), Some(value)),
+        None => match kernel.lookup(&dotted) {
+            Some(value) => (dotted.as_str(), Some(value)),
+            None => (wire.as_str(), None),
+        },
+    };
+    let value = read_found(found, name, || {
         format!(
-            "comprehension source `{dotted}`: the scope has no projection wire \
-             `{wire}`; `{}` is not a cursor with that projection here",
+            "comprehension source `{dotted}`: the scope has no wire `{wire}`; `{}` is neither \
+             a cursor with that projection nor a record with that member here",
             projection.base
         )
     })?;
@@ -3849,13 +3902,13 @@ mod tests {
     }
 
     /// The bare names an expression reads: no callee, named argument's
-    /// name, cast type, keyword literal, number suffix, member level,
-    /// string body or bound operand.
+    /// name, cast type, keyword literal, number suffix, string body or
+    /// bound operand; a member path whole, with its levels (`p.q`).
     #[test]
     fn bare_names_are_the_references_of_an_expression() {
         assert_eq!(
             bare_names("__operand_0 + b * f(x, size: n) as f64 + 1K + p.q + \"s t\" + true + b"),
-            ["b", "x", "n", "p"]
+            ["b", "x", "n", "p.q"]
         );
         assert_eq!(bare_names("(2 * __operand_1)"), Vec::<&str>::new());
         assert_eq!(bare_names("0x1F + 5m"), Vec::<&str>::new());

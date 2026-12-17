@@ -104,6 +104,9 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     //     element against the kernel and applies spread peeling.
     if trimmed.ends_with(']') && scan(trimmed).is_one_group('[') {
         let inner = &trimmed[1..trimmed.len() - 1];
+        if has_empty_element(inner) {
+            return Err(SourceParseError::EmptyElement(trimmed.to_string()));
+        }
         if bracket_is_pure_literal(inner) {
             return parse_literal_list(inner);
         }
@@ -166,6 +169,9 @@ pub fn parse_source(text: &str) -> Result<Source, SourceParseError> {
     // `"x", "y"`, is the same list bracketed: each element is a
     // literal, read as one by the one rule for strings, so a comma or a
     // keyword inside a string is part of it.
+    if has_empty_element(trimmed) {
+        return Err(SourceParseError::EmptyElement(trimmed.to_string()));
+    }
     if trimmed.contains(',')
         && (looks_like_bare_value_list(trimmed)
             || (list_elements(trimmed).len() > 1 && bracket_is_pure_literal(trimmed)))
@@ -317,31 +323,38 @@ fn split_on_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a st
 /// as `looks_like_literal_list` in
 /// `polydat::iteration::comprehension::eval`.
 fn looks_like_bare_value_list(text: &str) -> bool {
-    !text.chars().any(|c| {
-        matches!(
-            c,
-            '(' | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '\''
-                | '"'
-                | '+'
-                | '*'
-                | '/'
-                | '%'
-                | '='
-                | '<'
-                | '>'
-                | '!'
-                | '&'
-                | '|'
-                | '~'
-                | '^'
-                | '?'
-        )
-    })
+    // Each element is one word (comprehension_forms.md §3.1.4): `j in`
+    // and `#for k in b` are no words, and a list of them is no list.
+    let words = text
+        .split(',')
+        .all(|element| !element.trim().contains(char::is_whitespace));
+    words
+        && !text.chars().any(|c| {
+            matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '\''
+                    | '"'
+                    | '+'
+                    | '*'
+                    | '/'
+                    | '%'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '!'
+                    | '&'
+                    | '|'
+                    | '~'
+                    | '^'
+                    | '?'
+                    | '#'
+            )
+        })
 }
 
 /// Detect dynamic-placeholder text like `{a_{b}_c}` (nested
@@ -377,8 +390,21 @@ fn parse_literal_list(inner: &str) -> Result<Source, SourceParseError> {
     Ok(Source::Literal { values })
 }
 
+/// Whether a list's inside, split at its commas outside every bracket
+/// and string literal ([`scan`]), has an element that is empty: a comma
+/// first, last or after another. The inside of `[]`, empty, has none,
+/// and text with no comma outside its brackets is one element.
+fn has_empty_element(inner: &str) -> bool {
+    if inner.trim().is_empty() {
+        return false;
+    }
+    let parts = scan(inner).split_top_level(',');
+    parts.len() > 1 && parts.iter().any(|part| part.trim().is_empty())
+}
+
 /// The elements of a list's inside, split at its commas outside every
-/// bracket and string literal ([`scan`]), trimmed, empty ones dropped.
+/// bracket and string literal ([`scan`]), trimmed, empty ones dropped
+/// (a source with one is refused before, [`has_empty_element`]).
 fn list_elements(inner: &str) -> Vec<&str> {
     scan(inner)
         .split_top_level(',')
@@ -682,6 +708,10 @@ pub enum SourceParseError {
     /// (`exponential(-2)`, `normal(0, 0)`), naming the measure, the
     /// parameter, its domain and the value.
     MeasureParameterDomain(crate::comprehension::cardinality::ParameterOutOfDomain),
+    /// A list, bracketed or bare, with an element that is empty: a
+    /// comma before its first element (`[, 5]`), after its last
+    /// (`[5,]`) or after another (`[1,, 2]`). The list as written.
+    EmptyElement(String),
 }
 
 /// How a measure's call is written: `normal()` for the standard
@@ -744,6 +774,11 @@ impl std::fmt::Display for SourceParseError {
                  a step is a nonzero number"
             ),
             SourceParseError::InvalidLiteral(s) => write!(f, "invalid number literal {s}"),
+            SourceParseError::EmptyElement(list) => write!(
+                f,
+                "the list `{list}` has an empty element; {}",
+                crate::parser::LIST_RULE
+            ),
             SourceParseError::MeasureParameterDomain(out) => write!(f, "{out}"),
         }
     }

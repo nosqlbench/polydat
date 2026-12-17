@@ -99,7 +99,18 @@
 //! A combination's seed is a function of its values (and its salt) and
 //! the fuzzer's base seed, never of its position, so the same
 //! combination draws the same program in every tier and in a focused
-//! run. At the end the run prints the combinations it ran by part, the
+//! run.
+//!
+//! # Output
+//!
+//! A run prints its plan, a progress line every five seconds, its
+//! summary and its violations, and nothing else. The failures a check
+//! provokes and catches are its own to report: [`cover`] turns on
+//! polydat's downstream panic reporting
+//! (`set_panic_reporting_downstream`) and keeps the process's panic
+//! hook quiet while a check runs, so none of them is printed. A panic
+//! that escapes a check is a violation of its combination, with the
+//! panic's message whole. At the end the run prints the combinations it ran by part, the
 //! values, pairs and triples effectively covered of the space's, the
 //! count of combinations each named check was made on, the time and
 //! the seeds, and the violations, the first 30,000 characters of them.
@@ -1182,6 +1193,62 @@ fn flag(name: &str, default: bool) -> bool {
     }
 }
 
+/// The wall time between two progress lines of a run.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// Whether this thread is running a combination's check, whose
+    /// failures the check catches and reports itself, so the panic hook
+    /// prints none of them ([`quiet_checks`]).
+    static IN_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Send the failures a check provokes and catches to the check alone:
+/// polydat reports a node's failure downstream, in the panic or error
+/// the check receives, rather than through the panic hook
+/// (`set_panic_reporting_downstream`), and the process's panic hook
+/// prints nothing for a panic raised while a check runs on this thread
+/// ([`IN_CHECK`]). Every other panic is printed as before. Installed
+/// once per process.
+fn quiet_checks() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        polydat::set_panic_reporting_downstream(true);
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !IN_CHECK.with(|c| c.get()) {
+                previous(info);
+            }
+        }));
+    });
+}
+
+/// `check` on `combo`, with the panic hook quiet while it runs
+/// ([`quiet_checks`]). A panic that escapes the check, which it did not
+/// expect, is a violation of the combination with the panic's whole
+/// message, so the run reports it where it reports every other.
+fn checked(check: &(dyn Fn(&Combo) -> Outcome + Sync), combo: &Combo) -> Outcome {
+    IN_CHECK.with(|c| c.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(combo)));
+    IN_CHECK.with(|c| c.set(false));
+    result.unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "a panic with no message".to_string());
+        Outcome {
+            violations: vec![format!(
+                "combination {} (values {:?}, salt {}): the check panicked: {message}",
+                combo.index, combo.values, combo.salt
+            )],
+            effective: true,
+            idle: Vec::new(),
+            checks: Vec::new(),
+        }
+    })
+}
+
 /// One combination's outcome, kept for the coverage count.
 struct Ran {
     combo: Combo,
@@ -1206,6 +1273,8 @@ fn execute(
 ) -> Vec<Ran> {
     let taken = AtomicU64::new(0);
     let done = AtomicU64::new(0);
+    // Milliseconds since `start` at the last progress line.
+    let last_line = AtomicU64::new(start.elapsed().as_millis() as u64);
     let out: Mutex<Vec<Ran>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
@@ -1229,13 +1298,21 @@ fn execute(
                             values,
                             salt,
                         };
-                        let outcome = check(&combo);
+                        let outcome = checked(check, &combo);
                         violations_so_far.fetch_add(outcome.violations.len(), Ordering::SeqCst);
                         out.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push(Ran { combo, outcome });
                         let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n.is_multiple_of(250) {
+                        // One progress line per `PROGRESS_EVERY` of
+                        // wall time, from whichever thread passes it.
+                        let now = start.elapsed().as_millis() as u64;
+                        let last = last_line.load(Ordering::SeqCst);
+                        if now >= last + PROGRESS_EVERY.as_millis() as u64
+                            && last_line
+                                .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
                             eprintln!(
                                 "{name}: {} combinations in {:.1}s, {} violation(s) so far",
                                 from + n,
@@ -1315,6 +1392,7 @@ fn neighbours_per_row(space: &Space) -> usize {
 /// triple of the space no combination exercised.
 pub fn cover(space: Space, check: impl Fn(&Combo) -> Outcome + Sync) {
     let name = space.name;
+    quiet_checks();
     let tier = Tier::from_env();
     let threads = env_nonzero(
         "SUPERFUZZ_THREADS",

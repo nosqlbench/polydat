@@ -1272,32 +1272,32 @@ fn a_projection_with_no_wire_is_refused_with_what_the_name_is() {
         (
             "for_not_a_cursor",
             "input cycle: u64\nextern rows: str = \"*/4\"\nfor p in rows.partitions {\n  z := p\n}\n",
-            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "for_unbound",
             "input cycle: u64\nfor p in rows.partitions {\n  z := p\n}\n",
-            "error: `for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "for_unbound_strict",
             "pragma strict\ninput cycle: u64\nfor p in rows.partitions {\n  z := p\n}\n",
-            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `for p in rows.partitions` at line 3, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "producer_not_a_cursor",
             "input cycle: u64\nsweep := for p in rows.partitions\n",
-            "error: `sweep := for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `sweep := for p in rows.partitions` at line 2, col 1: source `rows.partitions`: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "binding_not_a_cursor",
             "input cycle: u64\nz := rows.partitions\n",
-            "error: `rows.partitions` at line 2, col 6: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `rows.partitions` at line 2, col 6: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "argument_not_a_cursor",
             "input cycle: u64\nn := partition_count(rows.partitions)\n",
-            "error: `rows.partitions` at line 2, col 22: `rows` is not a cursor in this scope, so it has no `partitions` projection",
+            "error: `rows.partitions` at line 2, col 22: `rows` is neither a record nor a cursor in this scope, so it has no `partitions`",
         ),
         (
             "for_extending",
@@ -1317,7 +1317,7 @@ fn a_projection_with_no_wire_is_refused_with_what_the_name_is() {
         (
             "for_inside_an_expression",
             "input cycle: u64\ncursor rows = range(0, 10) over \"*/2\"\nfor p in subdivide(rows.cursor, 2) {\n  z := p\n}\n",
-            "error: `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name",
+            "error: `for p in subdivide(rows.cursor, 2)` at line 3, col 1: the projection `rows.cursor` of the cursor `rows` is read inside a source expression; a source reads a cursor's projection only as the whole source (`x in rows.cursor`), so bind it to a name first (`v := rows.cursor`) and read the name",
         ),
     ] {
         let path = write_temp(name, program);

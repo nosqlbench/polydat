@@ -65,8 +65,17 @@
 //! remaining choices (names, literals, extra statements) come from the
 //! combination's seed. Each combination's program goes through the
 //! well-formed invariants, the engine sweep, and one mutation, and
-//! through two checks the random generator's programs do not get:
+//! through three checks the random generator's programs do not get:
 //!
+//! - **Each comprehension as an operand** ([`OPERAND_POSITIONS`]). The
+//!   comprehension of each top-level form, with its planned `where`s
+//!   and orders, is written as a `for` expression on either side of a
+//!   binary operator, under `-`, `!`, a cast and a member access, as a
+//!   call's argument and as a list's element, and each statement's
+//!   printed form must parse to the same tree. A `for` expression's
+//!   text runs to the end of its line, so the printer writes one that
+//!   is an operand in parentheses; this holds it to that whatever the
+//!   text ends in.
 //! - **The tuples of the planned traversal** ([`Probe`]). Every tuple
 //!   it dispenses is listed on the interpreter and on every other
 //!   engine, and must be the same in the same order everywhere. Over a
@@ -746,11 +755,11 @@ const REFUSALS: &[(&str, &str)] = &[
     // A cursor's projections.
     (
         "for fzp in fznocursor.partitions {\n    fzq := start_of(fzp)\n}",
-        "`fznocursor` is not a cursor in this scope, so it has no `partitions` projection",
+        "`fznocursor` is neither a record nor a cursor in this scope, so it has no `partitions`",
     ),
     (
         "fzq := partition_count(fznocursor.partitions)",
-        "`fznocursor` is not a cursor in this scope",
+        "`fznocursor` is neither a record nor a cursor in this scope",
     ),
     (
         "cursor fzext = until_elapsed(10, 5)\nfzq := partition_count(fzext.partitions)",
@@ -762,7 +771,7 @@ const REFUSALS: &[(&str, &str)] = &[
     ),
     (
         "cursor fzown = range(0, 10)\nfor fzp in subdivide(fzown.partitions, 2) {\n    fzq := start_of(fzp)\n}",
-        "the projection `fzown.partitions` is read inside a source expression",
+        "the projection `fzown.partitions` of the cursor `fzown` is read inside a source expression",
     ),
     // Retired type keywords, and a name that is no type.
     (
@@ -2999,11 +3008,112 @@ fn idle_of(used: u32) -> Vec<usize> {
 /// well-formed invariants, the probe of the planned traversal, and the
 /// combination's refusal. Returns the failures and whether the program
 /// compiled and ran.
+/// The positions a `for` expression takes as an operand, each with the
+/// statement that writes the comprehension text `{c}` there: of a
+/// binary operator on either side, of `-` and `!`, of a cast, under a
+/// member access, as a call's argument and as a list's element. An item
+/// of a list is written in parentheses, which group, since a bare list
+/// source would end at its first comma there (polydat_grammar.md
+/// §16.1); the printer writes the parentheses back only where that is
+/// so.
+const OPERAND_POSITIONS: &[(&str, &str)] = &[
+    ("the left operand of `/`", "fzop := (for {c}) / 6"),
+    ("the right operand of `+`", "fzop := 1 + (for {c})"),
+    ("the operand of `-`", "fzop := -(for {c})"),
+    ("the operand of `!`", "fzop := !(for {c})"),
+    ("the operand of a cast", "fzop := (for {c}) as u64"),
+    ("the base of a member access", "fzop := (for {c}).fzm"),
+    ("a call's argument", "fzop := fzf((for {c}), 2)"),
+    ("a list's element", "fzop := [(for {c}), 2]"),
+];
+
+/// A file with the spans of its tree dropped, so two parses of the same
+/// tree written at different places compare equal.
+fn shape(file: &PolydatFile) -> String {
+    let text = format!("{file:?}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("Span { ") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let end = after.find('}').map_or(after.len(), |e| e + 1);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The comprehension of each top-level `for` form of `source` that
+/// writes one inline, as text.
+fn top_level_comprehensions(source: &str) -> Vec<String> {
+    let Ok(parsed) = parse(source) else {
+        return Vec::new();
+    };
+    parsed
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            Statement::Binding(b) => match &b.value {
+                Expr::For(src) => Some(&**src),
+                _ => None,
+            },
+            Statement::For(f) => Some(&f.source),
+            _ => None,
+        })
+        // A traversal over a bound producer names it, which is no
+        // comprehension of its own.
+        .filter(|src| matches!(src.kind, ForSourceKind::Comprehension(_)))
+        .map(|src| src.to_text())
+        .collect()
+}
+
+/// Each top-level comprehension of `source` written as a `for`
+/// expression in every operand position ([`OPERAND_POSITIONS`]), held to
+/// the round trip with its value written out: the statement parses, and
+/// its printed form parses to the same tree, with spans dropped. Only
+/// the parse and the printer are judged; the compiler refuses most of
+/// these statements, since a `for` expression is a producer.
+fn check_operand_positions(source: &str, tag: &str) -> Vec<String> {
+    let mut failures = Vec::new();
+    for c in top_level_comprehensions(source) {
+        for (position, form) in OPERAND_POSITIONS {
+            let text = format!("{}\n", form.replace("{c}", &c));
+            let Ok(first) = parse(&text) else {
+                failures.push(format!(
+                    "{tag}a `for` expression as {position} does not parse:\n{text}"
+                ));
+                continue;
+            };
+            let printed = pp_file(&first);
+            match parse(&printed) {
+                Ok(again) if shape(&again) == shape(&first) => {}
+                Ok(again) => failures.push(format!(
+                    "{tag}a `for` expression as {position}: parse(print(parse(src))) is not \
+                     parse(src)\n  source:\n{text}  printed:\n{printed}  first:  {}\n  second: {}",
+                    shape(&first),
+                    shape(&again)
+                )),
+                Err(e) => failures.push(format!(
+                    "{tag}a `for` expression as {position}: the printed form does not parse: \
+                     {e}\n  source:\n{text}  printed:\n{printed}"
+                )),
+            }
+        }
+    }
+    failures
+}
+
 fn check_planned(plan: ForPlan, seed: u64, sweep: bool) -> Checked {
     let mut g = Gen::planned(seed, plan);
     let (source, expected) = g.program();
     let tag = format!("seed {seed:#x}: ");
     let mut checked = check_wellformed(&source, &expected, false, &tag, "");
+    checked
+        .failures
+        .extend(check_operand_positions(&source, &tag));
+    checked
+        .checks
+        .push("operands: each `for` as an operand round trips");
     checked.idle = idle_of(g.used);
     // `FUZZ_TRACE` shows each planned program and how it ended.
     if std::env::var_os("FUZZ_TRACE").is_some() {
@@ -3199,19 +3309,31 @@ fn cartesian_only(order: usize) -> bool {
         .is_some_and(|s| ["diagonal", "antidiagonal", "extrema", "shells"].contains(&s))
 }
 
-/// Whether `order`, under a second filter, is refused (V5 looks through
-/// one filter layer only): the strategies but `lex`, `reverse_lex` and
-/// `shuffle`, written bare or by keyword with no count, as measured
-/// over the chain `w o w o`; a `/n` or a count truncates and is taken.
+/// Whether the chain `w o w o`, `where p order s where q order s`, is
+/// refused under `order`: when `s` selects from the shape (`halton`,
+/// `sobol`, `lhs`, `extrema`, `shells`, `diagonal`, `antidiagonal`) and
+/// the first order is untruncated (bare, or by keyword with no count),
+/// the outer order reads through the filter and the untruncated order
+/// under it (comprehension_forms.md §7.4 O1) to two filters, one over
+/// the other, and V5 looks through one filter layer only (§5 V5). A
+/// truncated first order is an axis of its own (O2), and a strategy that
+/// selects from the sequence (`lex`, `reverse_lex`, `shuffle`) reads
+/// through nothing.
 fn refuses_nested_filters(order: usize) -> bool {
+    const FROM_THE_SHAPE: &[&str] = &[
+        "halton",
+        "sobol",
+        "lhs",
+        "extrema",
+        "shells",
+        "diagonal",
+        "antidiagonal",
+    ];
     let bare = STRATEGIES.len();
     let counted = order > bare && order <= 2 * bare
         || order > 2 * bare && KEYWORD_ORDERS[order - 1 - 2 * bare].1 != Cut::None;
-    !counted && strategy_of(order).is_some_and(|s| !["lex", "reverse_lex", "shuffle"].contains(&s))
+    !counted && strategy_of(order).is_some_and(|s| FROM_THE_SHAPE.contains(&s))
 }
-
-/// The source kind of a record member's list ([`SOURCES`]).
-const RECORD_MEMBER: usize = 28;
 
 /// The superfuzz's space: [`for_dimensions`] with their values named,
 /// the generator's idle dimensions under base seed `base` as its
@@ -3269,15 +3391,11 @@ fn for_space(base: u64) -> super::common::superfuzz::Space {
             Some((source, REPEATED)) if CONTINUOUS.contains(&source) => {
                 Some("repeated names over a continuous source unite continuous members")
             }
-            Some((RECORD_MEMBER, clause)) if [0, REPEATED, UNION].contains(&clause) => Some(
-                "a record member's list is refused as a clause's own source (read as a cursor's \
-                 projection); it runs only zipped",
-            ),
             _ => None,
         })
         .forbid(|p| match p.of(6, 7) {
             Some((order, 4)) if refuses_nested_filters(order) => Some(
-                "the chain `w o w o` puts this strategy over nested filters, which it refuses (V5)",
+                "under the chain `w o w o` a strategy that selects from the shape reads through the untruncated first order to a filter over a filter, which V5 refuses (comprehension_forms.md §7.4 O1, §5 V5)",
             ),
             _ => None,
         })

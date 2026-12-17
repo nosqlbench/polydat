@@ -95,11 +95,11 @@ fn parse_clause_from_sides(lhs: &str, rhs: &str, whole: &str) -> Result<Clause, 
                  (e.g. '(a, b) in (e1, e2)' or '(a, b) in zip_truncate(e1, e2)')"
             ));
         }
-        let vars = split_paren_group(lhs);
+        let vars = split_paren_group(lhs, whole)?;
         // For zip_truncate(...) / zip_cycle(...), `rhs_inner`
         // is the parenthesised arg list and parses identically
         // to the bare `(e1, e2)` form.
-        let exprs = split_paren_group(&rhs_inner);
+        let exprs = split_paren_group(&rhs_inner, whole)?;
         for v in &vars {
             if !is_simple_ident(v) {
                 return Err(format!(
@@ -157,18 +157,24 @@ fn is_paren_wrapped(s: &str) -> bool {
 
 /// Split a `(a, b, c)` group on its commas outside every inner
 /// bracket and string literal. Caller must ensure the input passes
-/// [`is_paren_wrapped`].
-fn split_paren_group(s: &str) -> Vec<String> {
+/// [`is_paren_wrapped`]. A group with an empty part, a comma first,
+/// last or after another (`(a, , b)`, `(a, b,)`), is refused, as a
+/// list with one is (polydat_grammar.md §2.5); `whole` is the clause,
+/// for the message.
+fn split_paren_group(s: &str, whole: &str) -> Result<Vec<String>, String> {
     let inner = &s[1..s.len() - 1];
-    let mut parts: Vec<String> = scan(inner)
+    let parts: Vec<String> = scan(inner)
         .split_top_level(',')
         .into_iter()
         .map(|p| p.trim().to_string())
         .collect();
-    if parts.last().is_some_and(String::is_empty) {
-        parts.pop();
+    if parts.iter().any(String::is_empty) {
+        return Err(format!(
+            "parallel-iter clause '{whole}': `{s}` has an empty element; {}",
+            crate::parser::LIST_RULE
+        ));
     }
-    parts
+    Ok(parts)
 }
 
 fn is_simple_ident(s: &str) -> bool {

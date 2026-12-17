@@ -190,6 +190,25 @@ Two tokens are easy to confuse:
 There is **no `..` token**: `..` lexes as two `.` tokens, and `range(a, b)`
 is an ordinary function call, not special syntax.
 
+<a id="sec-lists"></a>
+### 1.4 Lists and commas
+
+A list written with commas holds a value between each two commas, and no
+comma before its first element or after its last. This holds for every
+such list: a list literal (`[1, 2, 3]`), a call's arguments, a module's
+parameters and outputs, a function type's parameters, a comprehension's
+list source, bracketed or bare (`k in [1, 2]`, `k in 1, 2`, a tile's
+`@for k in [1, 2]` among them), and a zip group's names and sources
+(`(a, b) in (xs, ys)`). `[, 5, 6]`, `[1,, 2]`, `[1, 2,]`, `f(x,)` and
+`(a, b) in (xs, ys,)` are refused where they are written, naming the
+list. A record type alone may end with a comma (§15.1), as its members
+are declarations, one per line as often as not. `[]` is the empty list.
+
+```text
+v := [, 5, 6]                    # the list literal at line 1, col 6: a comma here opens the list before its first element; a list takes a value between each two commas and no comma before its first (polydat_grammar.md §1.4)
+s := fold(for k in [1,, 2], u64_add(_, _), 0)   # … source `[1,, 2]`: the list `[1,, 2]` has an empty element: a list holds a value between each two commas, and no comma before its first element or after its last (polydat_grammar.md §1.4)
+```
+
 ---
 
 <a id="sec-literals"></a>
@@ -1651,7 +1670,7 @@ around the body, and one the cursor lacks, are refused, naming the scope
 the cursor was found in:
 
 ```text
-`r.ordinal` at line 1, col 6: `r` is not a cursor in this scope, so it has no `ordinal` projection, and no scope around it declares a cursor `r`
+`r.ordinal` at line 1, col 6: `r` is neither a record nor a cursor in this scope, so it has no `ordinal`, and no scope around it declares a cursor `r`
 `q.bogus` at line 1, col 6: cursor `q` of the scope this module is built under has no projection `bogus`; its projections are `ordinal`, `partitions`; a cursor declared `over` a partition also has `cursor`
 ```
 
@@ -2354,8 +2373,17 @@ of the line at bracket depth zero or a `{` at bracket depth zero, whichever
 comes first (a bracketed union runs across lines, one member per line), with
 string literals skipped whole. The captured text is handed to the
 comprehension parser unchanged, so the comprehension grammar is defined
-only by that parser and `pp_file` prints the text back as written. Three
-rules follow:
+only by that parser and `pp_file` prints the text back as written. A
+string literal in the header closes on the line it opens on: one that
+does not is refused where it opens, since inside an open bracket the
+capture would otherwise run on through the comments and statements of
+the lines after it:
+
+```text
+for k in ["a, "b"] {    # unterminated string at line 1, col 17: a string in a `for` header closes on the line it opens on (polydat_grammar.md §16.1)
+```
+
+Three rules follow:
 
 - A traversal's `{` must open **on the same line** as its comprehension;
   `for k in 1..4` followed by a newline is a parse error naming the
@@ -2365,10 +2393,11 @@ rules follow:
   closing brace), so `for k in 1..9 where {k} > 3 {` reads as intended.
 - A trailing `//` or `#` comment on the line is not captured.
 
-A comprehension written as a call's argument, or as a parameter's type,
-is one item of a list: there the capture also ends at a comma at depth
-zero that begins no further clause (`, j in 0..3` goes on, `, step`
-ends it), and the comma is the call's. A list source in such a
+A comprehension written as a call's argument, as a list literal's
+element, or as a parameter's type, is one item of a list: there the
+capture also ends at a comma at depth zero that begins no further clause
+(`, j in 0..3` and `, (a, b) in (xs, ys)` go on, `, step` ends it), and
+the comma is the list's. A list source in such a
 comprehension is written in brackets, `k in [1, 2, 3]`.
 
 <a id="sec-for-fold"></a>

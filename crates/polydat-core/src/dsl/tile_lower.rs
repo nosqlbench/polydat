@@ -1346,7 +1346,9 @@ impl TileLowering {
     /// have, is refused with the refusal a `for` statement gives, naming
     /// the nearest known name. Inside a projection body the scope also
     /// has the enclosing projections' elements and the outer names the
-    /// body already reads.
+    /// body already reads. A projection or record member its source reads
+    /// that the scope has no wire for is refused first, as a `for`
+    /// statement's is ([`Compiler::check_source_projections`]).
     fn check_names(
         &self,
         compiler: &Compiler,
@@ -1355,14 +1357,23 @@ impl TileLowering {
         source: &ForSource,
         ctx: Option<&BodyContext>,
     ) -> Result<(), String> {
+        // A member of a record of a scope around this one, which a source
+        // reads by its wire (`p__xs`), is this scope's input of the dotted
+        // name (type_system.md §8.5).
         let has = |n: &str| {
             scope_wire_type(asm, n).is_some()
+                || (n.contains("__") && scope_wire_type(asm, &n.replace("__", ".")).is_some())
                 || ctx.is_some_and(|ctx| {
                     ctx.elements.iter().any(|(e, _)| e == n)
                         || ctx.cascade.iter().any(|(e, _, _)| e == n)
                         || ctx.known.contains_key(n)
                 })
         };
+        // A projection the scope has no wire for is refused as a `for`
+        // statement's is, before V3 would refuse the wire's name.
+        compiler
+            .check_source_projections(&format!("for {}", source.to_text()), source.span, c, &has)
+            .map_err(|e| format!("{}: projection: {e}", self.shown))?;
         let mut scope = compiler.scope_names(&has);
         if let Some(ctx) = ctx {
             scope.extend(ctx.elements.iter().map(|(e, _)| e.clone()));

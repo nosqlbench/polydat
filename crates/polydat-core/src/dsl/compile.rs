@@ -2862,15 +2862,17 @@ impl Compiler {
                         p.dotted(),
                     );
                 }
-                None if self.enclosing.is_some() => {
-                    return format!(
-                        "`{}` is not a cursor in this scope, so it has no `{}` projection, and no scope around it declares a cursor `{}`",
-                        p.base, p.path, p.base
-                    );
-                }
                 None => {
+                    if let Some(refusal) = self.record_projection_refusal(p) {
+                        return refusal;
+                    }
+                    let around = if self.enclosing.is_some() {
+                        format!(", and no scope around it declares a cursor `{}`", p.base)
+                    } else {
+                        String::new()
+                    };
                     return format!(
-                        "`{}` is not a cursor in this scope, so it has no `{}` projection",
+                        "`{}` is neither a record nor a cursor in this scope, so it has no `{}`{around}",
                         p.base, p.path
                     );
                 }
@@ -2909,14 +2911,62 @@ impl Compiler {
         )
     }
 
+    /// Why `p`, whose base is a record of this scope, names no wire of
+    /// it: the record has no such member, a member on its path is one
+    /// value with no members, or the path ends at a member that is a
+    /// record, which is no one value a source reads. `None` when the base
+    /// is no record of this scope.
+    fn record_projection_refusal(&self, p: &super::refs::ProjectionRef) -> Option<String> {
+        use super::records::Shape;
+        let mut ty = &self.records.get(&p.base)?.ty;
+        let mut shown = p.base.clone();
+        let mut members = p.path.split('.').peekable();
+        while let Some(member) = members.next() {
+            match ty.member(member) {
+                None => {
+                    return Some(format!(
+                        "`{shown}` has members {}, and no member `{member}`",
+                        ty.listed()
+                    ));
+                }
+                Some(Shape::Record(inner)) => {
+                    shown = format!("{shown}.{member}");
+                    if members.peek().is_none() {
+                        let example = inner
+                            .members()
+                            .first()
+                            .map(|(m, _)| format!(", such as `{shown}.{m}`"))
+                            .unwrap_or_default();
+                        return Some(format!(
+                            "`{shown}` is a record, with members {}, and a source reads a list or \
+                             one value; read one of its members{example}",
+                            inner.listed()
+                        ));
+                    }
+                    ty = inner;
+                }
+                Some(Shape::Value(t)) => {
+                    let next = members.peek()?;
+                    return Some(format!(
+                        "`{shown}.{member}` is a {}, not a record, so it has no member `{next}`",
+                        t.to_keyword()
+                    ));
+                }
+                Some(Shape::Function(_) | Shape::Source) => return None,
+            }
+        }
+        None
+    }
+
     /// Refuse the projections a comprehension statement of this scope
-    /// cannot read (for_traversal.md §3.3). A projection is a name of
-    /// the scope only as a whole source, so one read inside a source
-    /// expression is refused; and a whole-source projection reads a
-    /// wire of this scope, so one `has` does not have is refused
-    /// ([`Self::projection_refusal`]). Neither is a name a host could
-    /// bind later, so neither is left to V3 to warn about and read as
-    /// None.
+    /// cannot read (for_traversal.md §3.3). A projection reads the wire
+    /// its levels flatten to, as the whole source or inside a source
+    /// expression, so one `has` does not have is refused
+    /// ([`Self::projection_refusal`]), and a cursor's projection is read
+    /// only as the whole source, so one of a cursor inside a source
+    /// expression is refused; a record's member is a wire like any other,
+    /// read either way. Neither refusal is of a name a host could bind
+    /// later, so neither is left to V3 to warn about and read as None.
     pub(super) fn check_source_projections(
         &self,
         statement: &str,
@@ -2925,14 +2975,31 @@ impl Compiler {
         has: &dyn Fn(&str) -> bool,
     ) -> Result<(), String> {
         let at = |message: String| format!("`{statement}` at {}: {message}", span);
-        if let Some(p) = comprehension.inner_projections().first() {
-            let dotted = p.dotted();
-            return Err(at(format!(
-                "the projection `{dotted}` is read inside a source expression, where no scope supplies it; a source reads a projection only as the whole source (`x in {dotted}`), so bind it to a name first (`v := {dotted}`) and read the name"
-            )));
+        for p in comprehension.inner_projections() {
+            let cursor = self.cursor_schemas.iter().any(|c| c.name == p.base)
+                || self
+                    .enclosing
+                    .as_ref()
+                    .is_some_and(|e| e.find_cursor(&p.base).is_some());
+            if cursor {
+                let dotted = p.dotted();
+                return Err(at(format!(
+                    "the projection `{dotted}` of the cursor `{}` is read inside a source expression; a source reads a cursor's projection only as the whole source (`x in {dotted}`), so bind it to a name first (`v := {dotted}`) and read the name",
+                    p.base
+                )));
+            }
+            if !has(&p.wire()) && !has(&p.dotted()) {
+                return Err(at(format!(
+                    "`{}`: {}",
+                    p.dotted(),
+                    self.projection_refusal(&p)
+                )));
+            }
         }
         for p in comprehension.source_projections() {
-            if !has(&p.wire()) {
+            // A member of a record of a scope around this one reaches it
+            // as the input of its dotted name (type_system.md §8.5).
+            if !has(&p.wire()) && !has(&p.dotted()) {
                 return Err(at(format!(
                     "source `{}`: {}",
                     p.dotted(),
@@ -3673,7 +3740,9 @@ impl Compiler {
         at: lexer::Span,
     ) -> Result<crate::ast::PortType, String> {
         let mut src = String::from("input cycle: u64\n");
-        for name in polydat_grammar::refs::referenced_names(expr) {
+        // A member path reads its wire (`p__xs`), the extern the probe's
+        // field access reads it by.
+        for name in polydat_grammar::refs::source_reads(expr) {
             if name == "cycle" {
                 continue;
             }
@@ -3732,17 +3801,36 @@ impl Compiler {
                 &self.source_scope(),
             )?;
             self.pending_warnings.extend(warnings);
+            // A member of a record of this scope cascades under the name
+            // this scope reports it by (`p.day` for the wire `p__day`),
+            // which the binder copies it into the body by (type_system.md
+            // §8.5); the body reads it by its dotted name, and a source
+            // reads it by its wire, as a list-valued wire like any other
+            // (`k in p.xs`). A member of a record of a scope around this
+            // one is this scope's input of the dotted name already, and
+            // cascades on under it.
+            let scope_name = |name: &str| -> Option<String> {
+                if type_of(name).is_some() {
+                    return Some(name.to_string());
+                }
+                if let Some(dotted) = self.record_outputs.get(name) {
+                    return type_of(dotted).is_some().then(|| dotted.clone());
+                }
+                let dotted = name.replace("__", ".");
+                (dotted != name && type_of(&dotted).is_some()).then_some(dotted)
+            };
+            let outer_type = |name: &str| type_of(&scope_name(name)?);
             // A projection the scope has no wire for is refused, before
             // V3 could read it as None.
             self.check_source_projections(
                 &format!("for {}", f.source.to_text()),
                 f.span,
                 &comprehension,
-                &|n| type_of(n).is_some(),
+                &|n| outer_type(n).is_some(),
             )?;
             // V3 (comprehension_forms.md §5): the traversal supplies the
             // names of the scope it opens in, this program's.
-            let has = |n: &str| type_of(n).is_some();
+            let has = |n: &str| outer_type(n).is_some();
             self.check_statement_names(
                 &format!("for {}", f.source.to_text()),
                 f.span,
@@ -3753,22 +3841,12 @@ impl Compiler {
             // A `for` statement dispenses its comprehension (V8).
             crate::iteration::comprehension::check_dispensable(&comprehension)
                 .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
-            let mut probe = |expr: &str| self.probe_element_type_in(expr, type_of, f.source.span);
+            let mut probe =
+                |expr: &str| self.probe_element_type_in(expr, &outer_type, f.source.span);
             let reference =
-                |name: &str| type_of(name).and_then(super::traversal::reference_element);
+                |name: &str| outer_type(name).and_then(super::traversal::reference_element);
             let elements = element_types(&comprehension, &mut probe, &reference)
                 .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
-            // A member of a record of this scope cascades under the name
-            // this scope reports it by (`p.day` for the wire `p__day`),
-            // which the binder copies it into the body by (type_system.md
-            // §8.5); the body reads it by its dotted name.
-            let outer_type = |name: &str| {
-                type_of(name).or_else(|| {
-                    self.record_outputs
-                        .get(name)
-                        .and_then(|dotted| type_of(dotted))
-                })
-            };
             // An outer const known when the program is built is declared
             // in the body as itself rather than cascaded.
             let known = |name: &str| self.known_const_expr(name);
@@ -3801,7 +3879,7 @@ impl Compiler {
             let (mut child, mut cascade) =
                 child_file(f, &comprehension, &elements, &outer_type, &known)?;
             for (name, _) in cascade.iter_mut() {
-                if let Some(dotted) = self.record_outputs.get(name.as_str()) {
+                if let Some(dotted) = scope_name(name).filter(|scoped| scoped != name) {
                     for stmt in child.statements.iter_mut() {
                         if let Statement::ExternPort(port) = stmt
                             && port.name == *name
@@ -3809,7 +3887,7 @@ impl Compiler {
                             port.name = dotted.clone();
                         }
                     }
-                    *name = dotted.clone();
+                    *name = dotted;
                 }
             }
             let mut child_compiler = Compiler::with_lib_paths(

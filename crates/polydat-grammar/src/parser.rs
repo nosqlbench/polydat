@@ -43,6 +43,12 @@
 use crate::ast::*;
 use crate::lexer::{Span, Token, TokenKind};
 
+/// The rule every comma-separated list keeps, as a refusal of one that
+/// breaks it states it (polydat_grammar.md §1.4).
+pub(crate) const LIST_RULE: &str = "a list holds a value between each two commas, and no comma \
+                                    before its first element or after its last \
+                                    (polydat_grammar.md §1.4)";
+
 /// Parser state.
 struct Parser {
     tokens: Vec<Token>,
@@ -101,6 +107,45 @@ impl Parser {
             self.pos += 1;
         }
         tok
+    }
+
+    /// After an element of a comma-separated list closed by `close`
+    /// (`)` or `]`), whether another element follows: a comma is taken,
+    /// and the list goes on. A list holds a value between each two
+    /// commas and no comma after its last element (polydat_grammar.md
+    /// §1.4), so a comma before `close` or before another comma is
+    /// refused, naming `what` the list is.
+    fn list_comma(
+        &mut self,
+        close: &TokenKind,
+        what: impl FnOnce() -> String,
+    ) -> Result<bool, String> {
+        if !matches!(self.peek(), TokenKind::Comma) {
+            return Ok(false);
+        }
+        let at = self.span();
+        self.advance();
+        if self.peek() == close || matches!(self.peek(), TokenKind::Comma) {
+            return Err(format!(
+                "{}: the comma at {at} is followed by {}, not another element; {LIST_RULE}",
+                what(),
+                self.peek()
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Refuse a comma that opens a list, before its first element,
+    /// naming `what` the list is (polydat_grammar.md §1.4).
+    fn no_leading_comma(&self, what: impl FnOnce() -> String) -> Result<(), String> {
+        if matches!(self.peek(), TokenKind::Comma) {
+            return Err(format!(
+                "{}: the comma at {} comes before its first element; {LIST_RULE}",
+                what(),
+                self.span()
+            ));
+        }
+        Ok(())
     }
 
     fn expect(&mut self, expected: &TokenKind) -> Result<&Token, String> {
@@ -349,9 +394,7 @@ impl Parser {
         }
         while !variadic && !matches!(self.peek(), TokenKind::RParen | TokenKind::Eof) {
             params.push(self.expect_type()?);
-            if matches!(self.peek(), TokenKind::Comma) {
-                self.advance();
-            } else {
+            if !self.list_comma(&TokenKind::RParen, || "a function type's parameters".into())? {
                 break;
             }
         }
@@ -902,8 +945,10 @@ fn parse_module_def(p: &mut Parser) -> Result<Statement, String> {
             name: pname,
             typ: ptype,
         });
-        if matches!(p.peek(), TokenKind::Comma) {
-            p.advance();
+        if !p.list_comma(&TokenKind::RParen, || {
+            format!("the parameters of module '{name}'")
+        })? {
+            break;
         }
     }
     p.expect(&TokenKind::RParen)?;
@@ -927,8 +972,10 @@ fn parse_module_def(p: &mut Parser) -> Result<Statement, String> {
             name: oname,
             typ: otype,
         });
-        if matches!(p.peek(), TokenKind::Comma) {
-            p.advance();
+        if !p.list_comma(&TokenKind::RParen, || {
+            format!("the outputs of module '{name}'")
+        })? {
+            break;
         }
     }
     p.expect(&TokenKind::RParen)?;
@@ -1861,12 +1908,11 @@ fn parse_call(p: &mut Parser, func: String, span: Span) -> Result<Expr, String> 
     p.advance(); // consume '('
     let mut args = Vec::new();
 
+    p.no_leading_comma(|| format!("the arguments of `{func}`"))?;
     if !matches!(p.peek(), TokenKind::RParen) {
         loop {
             args.push(parse_arg(p)?);
-            if matches!(p.peek(), TokenKind::Comma) {
-                p.advance();
-            } else {
+            if !p.list_comma(&TokenKind::RParen, || format!("the arguments of `{func}`"))? {
                 break;
             }
         }
@@ -1931,12 +1977,13 @@ fn parse_array_lit(p: &mut Parser) -> Result<Expr, String> {
     p.advance(); // consume '['
     let mut elements = Vec::new();
 
+    p.no_leading_comma(|| format!("the list literal at {span}"))?;
     if !matches!(p.peek(), TokenKind::RBracket) {
         loop {
             elements.push(parse_expr(p)?);
-            if matches!(p.peek(), TokenKind::Comma) {
-                p.advance();
-            } else {
+            if !p.list_comma(&TokenKind::RBracket, || {
+                format!("the list literal at {span}")
+            })? {
                 break;
             }
         }
@@ -1963,6 +2010,165 @@ mod tests {
             Ok(_) => panic!("expected parse error from: {s:?}"),
             Err(e) => e,
         }
+    }
+
+    /// A list written with commas holds a value between each two and no
+    /// comma before its first element or after its last
+    /// (polydat_grammar.md §1.4): a list literal, a call's arguments, a
+    /// module's parameters and outputs and a function type's parameters
+    /// refuse an empty element, naming the list and the comma; a record
+    /// type alone may end with a comma, and `[]` and `f()` are empty.
+    #[test]
+    fn a_list_with_an_empty_element_is_refused_naming_the_list() {
+        let rule = "a list holds a value between each two commas, and no comma before its first \
+                    element or after its last (polydat_grammar.md §1.4)";
+        for (src, want) in [
+            (
+                "v := [, 5, 6]\n",
+                "the list literal at line 1, col 6: the comma at line 1, col 7 comes before its first element; ",
+            ),
+            (
+                "v := [1,, 2]\n",
+                "the list literal at line 1, col 6: the comma at line 1, col 8 is followed by `,`, not another element; ",
+            ),
+            (
+                "v := [1, 2,]\n",
+                "the list literal at line 1, col 6: the comma at line 1, col 11 is followed by `]`, not another element; ",
+            ),
+            (
+                "v := hash(1,)\n",
+                "the arguments of `hash`: the comma at line 1, col 12 is followed by `)`, not another element; ",
+            ),
+            (
+                "v := hash(, 1)\n",
+                "the arguments of `hash`: the comma at line 1, col 11 comes before its first element; ",
+            ),
+            (
+                "m(a: u64,) -> (b: u64) := {\n    b := a\n}\n",
+                "the parameters of module 'm': the comma at line 1, col 9 is followed by `)`, not another element; ",
+            ),
+            (
+                "m(a: u64) -> (b: u64,,) := {\n    b := a\n}\n",
+                "the outputs of module 'm': the comma at line 1, col 21 is followed by `,`, not another element; ",
+            ),
+            (
+                "m(f: fn(f64,) -> f64) -> (b: u64) := {\n    b := 1\n}\n",
+                "a function type's parameters: the comma at line 1, col 12 is followed by `)`, not another element; ",
+            ),
+        ] {
+            assert_eq!(parse_str_err(src), format!("{want}{rule}"), "{src}");
+        }
+        assert_eq!(
+            parse_str_err("m(a: u64 b: u64) -> (c: u64) := {\n    c := a\n}\n"),
+            "expected `)`, got `b` at line 1, col 10"
+        );
+        for src in [
+            "type R := {a: u64, b: u64,}\n",
+            "v := []\n",
+            "v := cycle_count()\n",
+            "v := [1, 2]\n",
+        ] {
+            parse_str(src);
+        }
+    }
+
+    /// A string literal in a `for` header closes on the line it opens
+    /// on (polydat_grammar.md §16.1). With one unclosed inside a bracket
+    /// the header ran on through the next lines, taking in their
+    /// comment and statement, and its printed form did not parse; it is
+    /// refused where it opens, at the top of the header and inside it.
+    #[test]
+    fn a_for_header_string_that_does_not_close_on_its_line_is_refused() {
+        for (src, at) in [
+            (
+                "for k in [\"a, \"b\"] {\n    # sweep\n    q := k\n}\n",
+                "line 1, col 17",
+            ),
+            ("for k in 'a {\n    q := k\n}\n", "line 1, col 10"),
+            (
+                "s := for k in [1, 2] where {k} == \"x order lex\n# sweep\nt := 1\n",
+                "line 1, col 35",
+            ),
+        ] {
+            assert_eq!(
+                lex(src).unwrap_err(),
+                format!(
+                    "unterminated string at {at}: a string in a `for` header closes on the line \
+                     it opens on (polydat_grammar.md §16.1)"
+                ),
+                "{src}"
+            );
+        }
+        // The `for` superfuzzer's mutant: a quote dropped inside the
+        // first list leaves the header's last string open, inside the
+        // bracket the list's own quotes no longer close, and the header
+        // took in the `# sweep` comment and the next statement.
+        let mutant = r#"input cycle: u64
+extern fz_st: stream(u64, keep: 4)
+sweep2 := for k1 in ["é", 'it\'s', "a where b", 'it\'s'] , k1 in ["日本", "q\"r", "p, q in r "p, q in r", "é"] where {k1} >= "verify" order reverse_lex where {k1} >= "日本"   # sweep
+derived3 := for sweep2 where {k1} >= "x order lex/1" order reverse_lex
+for k4 in ["naïve", "p, q in r", 'it\'s', "naïve"] , k5 in ["a where b", "naïve"] , k6 in ["x order lex/1", 'it\'s'] , k4 in ['it\'s', 'ü on ß'] , k5 in ["q\"r", "a where b", "x order lx/1"] , k6 in ["x order lex/1", 'it\'s'] where {k4} >= "read" order reverse_lex where {k5} >= "cold"{ // traverse
+    prod8 := for k7 in ['it\'s', "a where b", "naïve"] , k7 in ["a where b", "a where b", "q\"r", "x order lex/1"] where {k7} >= "x order lex/1" order reverse_lex where {k7} >= "cold"
+    w9 := mod(cycle, 45)
+    s10 := "{k4}-{cycle}"
+    tup11 := "{k4}|{k5}|{k6}"
+}
+"#;
+        assert_eq!(
+            lex(mutant).unwrap_err(),
+            "unterminated string at line 3, col 168: a string in a `for` header closes on the line \
+             it opens on (polydat_grammar.md §16.1)"
+        );
+        // Closed on its line, a string in the header is taken, and the
+        // printed form parses back to the same header.
+        let file = parse_str("for k in [\"a, \", \"b\"] {\n    q := k\n}\n");
+        let printed = pp_file(&file);
+        assert_eq!(pp_file(&parse_str(&printed)), printed);
+        assert!(printed.contains("for k in [\"a, \", \"b\"] {"), "{printed}");
+    }
+
+    /// A comprehension that is one item of a list, a call's argument or
+    /// a list literal's element, goes on past a comma that begins a
+    /// further clause, a zip group's among them, and ends at any other
+    /// (polydat_grammar.md §16.1); its printed form parses back the same.
+    #[test]
+    fn a_comprehension_in_a_list_ends_at_the_comma_that_begins_no_clause() {
+        let groups = "for (a, b) in (xs, ys), (c, d) in (xs, ys) where {a} > 1 order lex/3";
+        for (src, items) in [
+            (format!("s := f({groups}, 2)\n"), 2),
+            (format!("s := [{groups}, 2]\n"), 2),
+            ("s := [for k in 0..3, j in 0..2, 2]\n".to_string(), 2),
+            ("s := [1, for k in 0..3 order lex/2]\n".to_string(), 2),
+        ] {
+            let file = parse_str(&src);
+            let Statement::Binding(b) = &file.statements[0] else {
+                panic!("{src}");
+            };
+            let n = match &b.value {
+                Expr::Call(c) => c.args.len(),
+                Expr::ArrayLit(items, _) => items.len(),
+                other => panic!("{src}: {other:?}"),
+            };
+            assert_eq!(n, items, "{src}");
+            let printed = pp_file(&file);
+            assert_eq!(pp_file(&parse_str(&printed)), printed, "{src}");
+            assert_eq!(parse_str(&printed).statements.len(), 1, "{printed}");
+        }
+        // A `(` that groups opens no list, so a bare list source inside
+        // it is the comprehension's, and the printer's parentheses
+        // around an operand read back as written.
+        let src = "s := (for k in 0.7, 1.0, 2.4 where {k} > 1 order shells) / 6\n";
+        let file = parse_str(src);
+        let Statement::Binding(b) = &file.statements[0] else {
+            panic!("{src}");
+        };
+        assert!(
+            matches!(&b.value, Expr::BinOp(lhs, _, _) if matches!(**lhs, Expr::For(_))),
+            "{:?}",
+            b.value
+        );
+        let printed = pp_file(&file);
+        assert_eq!(pp_file(&parse_str(&printed)), printed);
     }
 
     fn cycle_modifier_of(f: &PolydatFile) -> BindingModifier {

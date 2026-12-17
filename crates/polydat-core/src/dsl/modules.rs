@@ -2133,6 +2133,25 @@ impl Compiler {
         let aliases = file_aliases(&file.statements)?;
         for stmt in &file.statements {
             if let Statement::ModuleDef(mdef) = stmt {
+                // A body binds each name once, as a program does; the
+                // refusal names the body's binding as written, where the
+                // inlined body would name the node it lowers to.
+                let mut bound: std::collections::HashMap<&str, super::lexer::Span> =
+                    std::collections::HashMap::new();
+                for b in mdef.body.iter().filter_map(|s| match s {
+                    Statement::Binding(b) => Some(b),
+                    _ => None,
+                }) {
+                    for target in &b.targets {
+                        if let Some(first) = bound.insert(target, b.span) {
+                            return Err(format!(
+                                "module '{}' (line {}): its body binds `{target}` twice, at {first} \
+                                 and at {}; a name is bound once in a scope",
+                                mdef.name, mdef.span.line, b.span
+                            ));
+                        }
+                    }
+                }
                 let resolved = Self::resolved_from_def(mdef, aliases.clone());
                 // A signature names only types there are, whether or not
                 // the program calls the module.

@@ -711,6 +711,42 @@ pub fn render_template(pieces: &[TilePiece], encoding: Option<&str>, opts: &Tile
     out
 }
 
+/// `text` with the blanks just inside its brackets dropped, after a `[`
+/// or `(` and before a `]` or `)`, outside its quoted strings: the same
+/// header, which reads the same.
+fn tight_brackets(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, '"' | '\'') {
+            let rest: String = chars[i..].iter().collect();
+            let len = scan::string_literal_len(&rest)
+                .map_or(chars.len() - i, |len| rest[..len].chars().count());
+            out.extend(&chars[i..i + len]);
+            i += len;
+            continue;
+        }
+        if c.is_whitespace() {
+            let after_open = out.ends_with(['[', '(']);
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let before_close = chars.get(j).is_some_and(|n| matches!(n, ']' | ')'));
+            if !after_open && !before_close {
+                out.extend(&chars[i..j]);
+            }
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// [`render_template`] of `pieces` whose text begins in the JSON string
 /// state `in_string`, into `out`.
 fn render_pieces(
@@ -720,9 +756,32 @@ fn render_pieces(
     opts: &TileOptions,
     out: &mut String,
 ) {
-    // A header inside a JSON string is JSON string text.
+    // A header inside a JSON string is JSON string text. A hole cannot
+    // appear in a header, so one that holds the open delimiter (`[ `
+    // in a union's `[ for …` under the delimiters `[ ` and `]]`) is
+    // written with the blanks inside its brackets dropped, where that
+    // takes the delimiter out of it.
     let header = |text: String, in_string: bool| {
+        let text = if text.contains(opts.open.as_str()) {
+            let tight = tight_brackets(&text);
+            if tight.contains(opts.open.as_str()) {
+                text
+            } else {
+                tight
+            }
+        } else {
+            text
+        };
         if in_string { json_escaped(&text) } else { text }
+    };
+    // A block's closing brace, after a blank unless the text before it
+    // ends in the sigil and a directive's keyword, which a blank after
+    // would make a directive (`@if` of static text before `}`).
+    let close = |out: &mut String| {
+        let keyword = ["for", "if"]
+            .iter()
+            .any(|k| out.ends_with(&format!("{}{k}", opts.sigil)));
+        out.push_str(if keyword { "}" } else { " }" });
     };
     for piece in pieces {
         match piece {
@@ -749,7 +808,7 @@ fn render_pieces(
                 out.push_str(&header(text, in_string));
                 out.push_str(" { ");
                 render_pieces(body, json, in_string, opts, out);
-                out.push_str(" }");
+                close(out);
             }
             TilePiece::Branch {
                 cond,
@@ -762,13 +821,13 @@ fn render_pieces(
                 out.push_str(&header(text, in_string));
                 out.push_str(" { ");
                 render_pieces(then, json, in_string, opts, out);
-                out.push_str(" }");
+                close(out);
                 if let Some(o) = otherwise {
                     out.push(' ');
                     out.push_str(&opts.sigil);
                     out.push_str("else { ");
                     render_pieces(o, json, in_string, opts, out);
-                    out.push_str(" }");
+                    close(out);
                 }
             }
         }
