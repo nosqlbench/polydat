@@ -588,6 +588,40 @@ where
     })
 }
 
+/// The text [`bind_operands`] makes of `text` whatever its names are
+/// bound to, and the name each of its operands reads, in order: `Some`
+/// when every placeholder of `text` is a whole operand that names one
+/// name (`{x} * 2.0`, `f({a}, {b.c})`) and the rest of it holds no brace
+/// and no backslash, so binding it substitutes no text. An evaluator
+/// that reads such a text again and again binds it once and then only
+/// looks up each name, where a name every lookup finds is the operand
+/// [`bind_operands`] makes of it. `None` for a text with a composed
+/// placeholder (`{a_{b}}`), one inside a string or beside a larger token,
+/// or an escape, whose text depends on what its names read.
+pub(crate) fn operand_template(text: &str) -> Option<(String, Vec<String>)> {
+    let plain = |piece: &str| !piece.contains(['{', '}', '\\']);
+    let mut out = String::with_capacity(text.len());
+    let mut names = Vec::new();
+    let mut at = 0;
+    for span in operand_spans(text) {
+        let piece = &text[at..span.start];
+        let body = text[span.start + 1..span.end - 1].trim();
+        if !plain(piece) || !plain(body) || !is_name_path(body) {
+            return None;
+        }
+        out.push_str(piece);
+        out.push_str(&format!("{OPERAND_PREFIX}{}", names.len()));
+        names.push(body.to_string());
+        at = span.end;
+    }
+    let rest = &text[at..];
+    if !plain(rest) {
+        return None;
+    }
+    out.push_str(rest);
+    Some((out, names))
+}
+
 /// The byte ranges of the placeholders of `text` that are whole
 /// operands ([`bind_operands`]), in order.
 fn operand_spans(text: &str) -> Vec<std::ops::Range<usize>> {

@@ -722,6 +722,7 @@ impl TileLowering {
                                     source.to_text()
                                 )
                             })?;
+                    self.prepare_predicates(compiler, &comprehension, &elements, source)?;
                     // Generator-call sources are expressions over the
                     // enclosing scope: each compiles to a wire here and
                     // its value reaches the render node as an input, so
@@ -1420,6 +1421,28 @@ impl TileLowering {
         Ok(())
     }
 
+    /// Build a projection's predicates over its elements' types, which
+    /// are all a projection's predicate reads (polytile.md §5.4):
+    /// [`Compiler::prepare_predicates`], refused as the projection's
+    /// error.
+    fn prepare_predicates(
+        &self,
+        compiler: &Compiler,
+        c: &crate::iteration::comprehension::Comprehension,
+        elements: &[(String, crate::ast::PortType)],
+        source: &ForSource,
+    ) -> Result<(), String> {
+        compiler
+            .prepare_predicates(
+                &format!("for {}", source.to_text()),
+                source.span,
+                &crate::iteration::comprehension::runtime::PredicateKernels::of(c),
+                elements,
+                &|_| None,
+            )
+            .map_err(|e| format!("{}: projection {e}", self.shown))
+    }
+
     /// A projection inside a projection body (polytile.md §5.4). The body
     /// program is Polydat source, so the nested projection becomes a
     /// `tile` statement inside it, compiled by this same lowering one
@@ -1464,6 +1487,7 @@ impl TileLowering {
                         source.to_text()
                     )
                 })?;
+        self.prepare_predicates(compiler, &comprehension, &nested_elements, source)?;
         // Generator expressions of the nested source read the scope's
         // wires; they must reach the body program too, and so must the
         // wire of a projection that is a whole source.

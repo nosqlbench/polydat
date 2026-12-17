@@ -625,13 +625,14 @@ it stands:
   infinity is refused naming it.
 
   How an operand stands in its expression's program depends on who
-  evaluates it. A program that evaluates a source while it runs — a
-  `fold`, a producer, a `for` statement when its traversal opens, a
-  tile's `@for` when it renders — builds the expression's program once,
-  each operand an input of the value's type, a wire as a binding reads
-  it: an operand that moves from cycle to cycle (`vec_tail(vals, 3 +
-  cycle % 2)` reads `cycle`) writes its value into that program and
-  pulls, and builds nothing. Two operands are the literals of their
+  evaluates it. A program that evaluates a source or a predicate while
+  it runs — a `fold`, a producer, a `for` statement when its traversal
+  opens, a tile's `@for` when it renders — builds the expression's
+  program once, each operand an input of the value's type, a wire as a
+  binding reads it: an operand that moves from cycle to cycle
+  (`vec_tail(vals, 3 + cycle % 2)` reads `cycle`), or from tuple to
+  tuple (`where {i} % 3 == 0` reads each tuple's `i`), writes its value
+  into that program and pulls, and builds nothing. Two operands are the literals of their
   values instead, read from the expression and the nodes' signatures,
   since a literal and a wire differ there: one a constant parameter of
   a node reads, inside its argument (`regex_match(s, {pattern})`,
@@ -652,11 +653,15 @@ it stands:
   the program is built. §10.7.0 says when each refusal is raised.
 
   A source keeps the kernels its expressions are evaluated in across
-  its evaluations, as a predicate does (`dsl::compile::BoundKernels`):
-  a source that depends on an earlier axis is evaluated once per tuple
-  of the axes before it, and a fold's sources across every evaluation
-  of the fold, and each evaluation writes its operands into the kernel
-  it built the first time and pulls. An operand that is a whole
+  its evaluations, as a predicate does across its tuples
+  (`dsl::compile::BoundKernels`): a source that depends on an earlier
+  axis is evaluated once per tuple of the axes before it, and a fold's
+  sources across every evaluation of the fold, and each evaluation
+  writes its operands into the kernel it built the first time and
+  pulls. A predicate a program evaluates keeps its kernels across every
+  evaluation of its comprehension too, held by the fold's program, the
+  `for` statement's traversal or the tile's projection
+  (`iteration::comprehension::runtime::PredicateKernels`). An operand that is a whole
   argument or bound, `fib({n})` and `0..{n}`, is its value with no
   expression built, and an expression whose operands are all literals
   is folded once.
@@ -4095,6 +4100,48 @@ Each refusal names the expression with each operand's value written in
 place of its placeholder, under the clause, as the traversal's, the
 fold's and the tile's errors always have.
 
+**What is refused when, for a predicate.** A `where` predicate is
+evaluated per tuple (§10.9.1), its arithmetic, calls and casts through
+the language, and a predicate a program evaluates (a `fold`, a `for`
+statement, a producer or a derivation either reads, a tile's `@for` at
+any depth, in a module body or a `for` body) is built when the
+comprehension is built, on the same terms as a source computed while
+the program runs. Each expression of it is built once, its operands
+(the tuple's elements and the scope's names it reads) inputs of their
+wires' types, and kept with its kernel by the comprehension's owner
+(the fold's program, the traversal, the tile's projection), which every
+tuple and every evaluation after writes its operands into and pulls:
+
+- a predicate that is no expression is refused when the comprehension
+  is built (`ValidationError::PredicateSyntax`), and so is one that
+  reads a name nothing binds (§5 V3), as before;
+- an expression that calls an unknown node, or has a type error over
+  its operands' types (`{i} + -1` over a `u64` element, refused as
+  `i + -1` is in a binding), or a division by a `0` the expression
+  writes (`{x} / 0`), is refused when the comprehension is built,
+  naming the statement and the predicate, ``predicate `{i} + -1 > 0`:
+  '{i} + -1' is refused: …``; where an operand's type is known only
+  when it is read (an element of a string's tokens, a `dyn`), at the
+  first tuple that reaches the expression;
+- a value a constant parameter of a node refuses, read there from an
+  operand (`clamp({x}, 0.0, {x})`), is refused by the tuple that reads
+  it, which builds the program for that value, as for a source; the
+  comprehension's error, `RuntimeError::FilterEval`, names the
+  predicate and the expression with the values it read;
+- a value a node fails on at run time fails that tuple's evaluation,
+  and so the comprehension's, with `EmbeddingError::RunValue` inside
+  `RuntimeError::FilterEval`;
+- a value a node answers None for at run time (`10 / {i}` at `i` 0)
+  makes the expression None, so the comparison or connective reading it
+  is None and the tuple is not kept, as a tuple whose element is None
+  is not (none_semantics.md Rule 1).
+
+A host's evaluation of a comprehension (`evaluate_spec`, the
+evaluators of `iteration::comprehension::runtime`, a coordinate stream)
+writes each `u64`, `f64` and string operand of a predicate's
+expression as its literal, as it does a source's, so it computes and
+refuses what it did.
+
 A statically-evaluable source whose evaluator returns
 `NeedsContext` is a polydat bug, not a workload-author error.
 A context-required source whose evaluator fails because
@@ -4672,11 +4719,18 @@ same way (`predicate::CompiledPredicate`), per tuple:
   of different kinds is an error naming both. A NaN is unordered: no
   ordering comparison with it holds.
 - **Everything else.** Arithmetic, a call, a cast, or a bitwise
-  operator is evaluated as a Polydat expression: its text, with each
-  element's value written in, under the language's own rules
-  ([polydat_grammar.md](polydat_grammar.md) §6.2), charged to the
-  scope's ledger. A predicate the tree grammar does not accept is
-  evaluated whole the same way.
+  operator is evaluated as a Polydat expression under the language's
+  own rules ([polydat_grammar.md](polydat_grammar.md) §6.2), charged to
+  the scope's ledger, each whole-operand placeholder bound to the value
+  it reads (§3.1.5). Its text is bound once, when the predicate is
+  parsed, where every placeholder in it is a whole operand naming one
+  name, so a tuple only looks up those names. In a predicate a program
+  evaluates, each operand is an input of its type, and the expression
+  is built once, when the comprehension is built, and kept with its
+  kernel across tuples and evaluations; a host's evaluation writes a
+  `u64`, an `f64` and a string as its literal (§10.7.0, "What is
+  refused when, for a predicate"). A predicate the tree grammar does
+  not accept is evaluated whole the same way.
 - **Result.** A tuple passes when the predicate's value is true. An
   evaluation that fails is the comprehension's error,
   `RuntimeError::FilterEval`, naming the predicate.

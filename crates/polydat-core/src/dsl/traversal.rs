@@ -62,6 +62,12 @@ pub struct Traversal {
     /// engines (engines.md §3.6): compiled once per engine, on the
     /// first activation that asks.
     pub body: Arc<BodySource>,
+    /// The comprehension's filters' predicates, built with the
+    /// traversal and kept with their kernels across every opening of it,
+    /// on every engine and by every kernel over the program
+    /// ([`PredicateKernels`](crate::iteration::comprehension::runtime::PredicateKernels)):
+    /// a clone of the traversal, which each opening takes, shares them.
+    pub(crate) predicates: Arc<crate::iteration::comprehension::runtime::PredicateKernels>,
 }
 
 /// A traversal body as its parent compiled it: the child file and the

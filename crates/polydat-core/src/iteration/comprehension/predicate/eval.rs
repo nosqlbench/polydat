@@ -22,6 +22,17 @@
 //! A placeholder that is part of a larger token or inside a quoted
 //! string substitutes text (comprehension_forms.md §3.1.5).
 //!
+//! An expression whose placeholders are all whole operands naming one
+//! name is bound once, when the predicate is parsed, so a tuple only
+//! looks up its operands' names. A predicate a host evaluates
+//! ([`CompiledPredicate::new`]) writes each `u64`, `f64` and string
+//! operand as its literal; one a program evaluates
+//! (`CompiledPredicate::per_cycle`) writes every operand as an
+//! `extern` of its type, so each expression is built once, and the build
+//! builds it when it builds the comprehension
+//! (`CompiledPredicate::prepare`, comprehension_forms.md §10.7.0). A
+//! value a node answers None for at run time makes the expression None.
+//!
 //! Values compare as scalars: integers and floats compare numerically
 //! with each other, strings and booleans with their own kind, and a
 //! value of one kind is never equal to a value of another, so
@@ -47,7 +58,7 @@
 //! keeps no tuple.
 
 use crate::ast::{Value, ValueRef};
-use crate::dsl::compile::{BoundKernels, eval_bound_expr_for};
+use crate::dsl::compile::{BoundKernels, eval_bound_expr_for, eval_operands_for};
 use crate::iteration::comprehension::ast::Comprehension;
 use crate::iteration::comprehension::runtime::{RuntimeError, RuntimeTuple};
 use crate::iteration::comprehension::source::{LiteralValue, Source};
@@ -64,9 +75,28 @@ pub struct CompiledPredicate {
     /// The spans of the expressions evaluated through the language that
     /// read a bare word, which reads None, so each of them is None.
     bare: Vec<std::ops::Range<usize>>,
+    /// Each expression evaluated through the language whose binding
+    /// substitutes no text, bound once
+    /// ([`operand_template`](crate::kernel::interp::operand_template)):
+    /// a tuple then only looks up the names its operands read.
+    bound: Vec<BoundNode>,
     /// The kernels its expressions are evaluated in, kept between
     /// tuples so a tuple only writes its operands and pulls.
     kernels: BoundKernels,
+}
+
+/// An expression of a predicate bound once: the text
+/// [`bind_operands`] makes of it, and the name each operand reads.
+#[derive(Debug, Clone)]
+struct BoundNode {
+    /// The expression's span in the predicate.
+    span: std::ops::Range<usize>,
+    /// The expression, each operand the name it is bound to.
+    text: String,
+    /// Each operand's name in [`Self::text`], in order.
+    operands: Vec<String>,
+    /// The name each operand reads, in the same order.
+    names: Vec<String>,
 }
 
 /// A value a predicate compares.
@@ -90,20 +120,83 @@ impl std::fmt::Display for Scalar {
 }
 
 impl CompiledPredicate {
-    /// Parse `text`.
+    /// Parse `text`, for an evaluation a host asks for: each `u64`, `f64`
+    /// and string operand of an expression the language evaluates is the
+    /// literal of its value ([`BoundKernels::new`]).
     pub fn new(text: &str) -> Self {
+        Self::with_kernels(text, BoundKernels::new())
+    }
+
+    /// Parse `text`, for a comprehension a program evaluates while it
+    /// runs: each operand of an expression the language evaluates is an
+    /// `extern` of its type ([`BoundKernels::per_cycle`]), so the
+    /// expression is built once, whatever values its operands take.
+    pub(crate) fn per_cycle(text: &str) -> Self {
+        Self::with_kernels(text, BoundKernels::per_cycle())
+    }
+
+    /// Parse `text`, its expressions evaluated in `kernels`.
+    fn with_kernels(text: &str, kernels: BoundKernels) -> Self {
         let tree = parse_predicate(text).unwrap_or(Predicate {
             kind: PredicateKind::Expr,
             span: 0..text.len(),
         });
         let mut bare = Vec::new();
         collect_bare(&tree, text, &mut bare);
+        let mut bound = Vec::new();
+        collect_bound(&tree, text, &bare, &mut bound);
         Self {
             text: text.to_string(),
             tree,
             bare,
-            kernels: BoundKernels::new(),
+            bound,
+            kernels,
         }
+    }
+
+    /// Build each expression of the predicate that the language
+    /// evaluates over operands of the types `type_of` gives the names
+    /// they read, as the predicate's evaluation in a program will run it
+    /// ([`Self::per_cycle`]), without evaluating it: what the build does
+    /// when it builds the comprehension, so an expression that calls an
+    /// unknown node, or has a type error over its operands' types, is
+    /// refused then. An expression that reads a name `type_of` does not
+    /// type, or whose type is known only when it is read (`dyn`), is
+    /// built by the first tuple that reaches it, as is one whose text
+    /// depends on its names' values. The refusal names the expression as
+    /// written.
+    pub(crate) fn prepare(
+        &self,
+        type_of: &dyn Fn(&str) -> Option<crate::ast::PortType>,
+        ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+    ) -> Result<(), String> {
+        for node in &self.bound {
+            let Some(types) = node
+                .names
+                .iter()
+                .map(|name| type_of(name).and_then(operand_type))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let operands: Vec<(String, crate::ast::PortType)> =
+                node.operands.iter().cloned().zip(types).collect();
+            crate::dsl::compile::prepare_bound_expr(&node.text, &operands, ledger).map_err(
+                |e| {
+                    let written = |text: String| {
+                        node.operands
+                            .iter()
+                            .zip(&node.names)
+                            .rev()
+                            .fold(text, |t, (operand, name)| {
+                                t.replace(operand, &format!("{{{name}}}"))
+                            })
+                    };
+                    e.map_text(written).to_string()
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// The predicate as written.
@@ -152,9 +245,23 @@ impl CompiledPredicate {
         if self.bare.contains(&node.span) {
             return Ok(None);
         }
-        let text = node.text(&self.text);
         let layered = Layered::new(tuple, scope);
         let layered: &dyn Lookup = &layered;
+        // An expression bound once looks up its operands' names, and an
+        // operand that reads None makes it None (Rule 1).
+        if let Some(bound) = self.bound.iter().find(|b| b.span == node.span) {
+            let mut operands: Vec<(String, Value)> = Vec::with_capacity(bound.names.len());
+            for (operand, name) in bound.operands.iter().zip(&bound.names) {
+                match layered.lookup(name) {
+                    None | Some(Value::None) => return Ok(None),
+                    Some(value) => operands.push((operand.clone(), value)),
+                }
+            }
+            let value = eval_operands_for(&bound.text, &operands, scope.ledger(), &self.kernels)
+                .map_err(|e| e.map_text(|t| with_values(t, &operands)).to_string())?;
+            return Ok((!matches!(value, Value::None)).then_some(value));
+        }
+        let text = node.text(&self.text);
         // Interpolating None yields None (Rule 1).
         let none = std::cell::Cell::new(false);
         // A placeholder that is a whole operand, such as a call
@@ -171,8 +278,9 @@ impl CompiledPredicate {
         if none.get() {
             return Ok(None);
         }
-        let value = eval_bound_expr_for(&bound?, scope.ledger(), &self.kernels)
-            .map_err(|e| e.to_string())?;
+        let bound = bound?;
+        let value = eval_bound_expr_for(&bound, scope.ledger(), &self.kernels)
+            .map_err(|e| e.map_text(|t| with_values(t, &bound.operands)).to_string())?;
         Ok((!matches!(value, Value::None)).then_some(value))
     }
 
@@ -255,6 +363,94 @@ impl CompiledPredicate {
             }
         }))
     }
+}
+
+/// The type of the value a predicate's operand reads from a wire or an
+/// element declared `ty`, where every value of it is of one type: the
+/// type itself for a value's own type, and `f64` for an `f32` or `f16`,
+/// which a predicate reads through the number it holds. `None` where the
+/// value's type is known only when it is read (`dyn`), or a value is
+/// carried in a wider one (`u32` in a `u64`).
+fn operand_type(ty: crate::ast::PortType) -> Option<crate::ast::PortType> {
+    use crate::ast::PortType as P;
+    match ty {
+        P::U64
+        | P::I64
+        | P::U128
+        | P::I128
+        | P::F64
+        | P::Bool
+        | P::Str
+        | P::Bytes
+        | P::Json
+        | P::VecF32
+        | P::VecI32
+        | P::VecF64
+        | P::VecI64
+        | P::VecF16
+        | P::VecI16
+        | P::VecI8
+        | P::VecU64
+        | P::VecBool
+        | P::VecStr => Some(ty),
+        P::F32 | P::F16 => Some(P::F64),
+        _ => None,
+    }
+}
+
+/// Each expression under `node` that the evaluator hands to the language,
+/// reads no bare word, and binds to a text that substitutes no text
+/// ([`operand_template`](crate::kernel::interp::operand_template)),
+/// bound once.
+fn collect_bound(
+    node: &Predicate,
+    text: &str,
+    bare: &[std::ops::Range<usize>],
+    out: &mut Vec<BoundNode>,
+) {
+    match &node.kind {
+        PredicateKind::Or(parts) | PredicateKind::And(parts) => {
+            for part in parts {
+                collect_bound(part, text, bare, out);
+            }
+        }
+        PredicateKind::Not(inner) => collect_bound(inner, text, bare, out),
+        PredicateKind::Compare(_, a, b) => {
+            collect_bound(a, text, bare, out);
+            collect_bound(b, text, bare, out);
+        }
+        PredicateKind::In(needle, items) => {
+            collect_bound(needle, text, bare, out);
+            for item in items {
+                collect_bound(item, text, bare, out);
+            }
+        }
+        PredicateKind::Element(_) | PredicateKind::Literal(_) => {}
+        PredicateKind::Arith(..) | PredicateKind::Expr => {
+            if bare.contains(&node.span) {
+                return;
+            }
+            if let Some((bound, names)) = crate::kernel::interp::operand_template(node.text(text)) {
+                out.push(BoundNode {
+                    span: node.span.clone(),
+                    text: bound,
+                    operands: (0..names.len())
+                        .map(|i| format!("{}{i}", crate::kernel::interp::OPERAND_PREFIX))
+                        .collect(),
+                    names,
+                });
+            }
+        }
+    }
+}
+
+/// `message` with each of `operands`' names written as the value it is
+/// bound to, the last first so `__operand_1` is not read inside
+/// `__operand_10`: an error names what the expression read.
+fn with_values(message: String, operands: &[(String, Value)]) -> String {
+    operands.iter().rev().fold(message, |m, (name, value)| {
+        m.replace(name, &value.to_display_string())
+    })
 }
 
 /// The value the tuple binds to `name`, or the scope does when the tuple

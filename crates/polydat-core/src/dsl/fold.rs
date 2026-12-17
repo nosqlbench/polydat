@@ -664,6 +664,16 @@ impl Compiler {
             super::traversal::element_types(comprehension.tree(), &mut probe, &reference)
                 .map_err(|e| refuse(format!("its source `for {}`: {e}", source.to_text())))?
         };
+        // The predicates are built with the fold, over the elements' and
+        // the scope's types (comprehension_forms.md §10.7.0); the fold's
+        // program keeps them ([`SourceKernels`]).
+        self.prepare_predicates(
+            &statement,
+            span,
+            &crate::iteration::comprehension::runtime::PredicateKernels::of(comprehension.tree()),
+            &elements,
+            &|n| type_of(asm, n),
+        )?;
         let names: Vec<String> = elements.iter().map(|(n, _)| n.clone()).collect();
         let listed = names
             .iter()

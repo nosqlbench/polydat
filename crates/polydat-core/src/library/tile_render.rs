@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::ast::SlotShape;
 use crate::ast::{PortType, Value, ValueRef};
 use crate::iteration::comprehension::runtime::{
-    IndexedTuples, RuntimeTuple, evaluate_indexed, evaluate_indexed_per_cycle,
+    IndexedTuples, PredicateKernels, RuntimeTuple, evaluate_indexed, evaluate_indexed_per_cycle,
 };
 use crate::iteration::comprehension::{Mode, StreamerValue, Validated, validate};
 use crate::kernel::interp::Layered;
@@ -283,6 +283,10 @@ enum RtOp {
         /// lowering did does not travel with it
         /// (comprehension_forms.md §9.6).
         comprehension: Validated,
+        /// The comprehension's filters' predicates, kept with their
+        /// kernels across renders
+        /// ([`PredicateKernels`]).
+        predicates: PredicateKernels,
         child: usize,
         sep: &'static str,
         body: Vec<RtOp>,
@@ -346,6 +350,7 @@ fn lower_ops(ops: &[TileOp]) -> Result<Vec<RtOp>, String> {
                         .map_err(|e| format!("projection `for {}`: {e}", stream.text))?;
                     RtOp::Repeat {
                         text: stream.text,
+                        predicates: PredicateKernels::of(&comprehension),
                         comprehension,
                         child: *child,
                         sep: StaticInterner::intern(sep),
@@ -757,6 +762,7 @@ impl TileProgram {
                 RtOp::Repeat {
                     text,
                     comprehension,
+                    predicates,
                     child: child_idx,
                     sep,
                     body,
@@ -794,7 +800,7 @@ impl TileProgram {
                                 .collect();
                             let scope = Layered::new(&values, &*self.canonicals[*child_idx]);
                             Projection::Indexed(
-                                evaluate_indexed_per_cycle(comprehension, &scope).unwrap_or_else(|e| {
+                                evaluate_indexed_per_cycle(comprehension, &scope, predicates).unwrap_or_else(|e| {
                                     panic!(
                                         "tile '{}': projection `for {text}` failed at render: {e}",
                                         self.spec.name

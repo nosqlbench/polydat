@@ -72,7 +72,8 @@ pub enum EmbeddingError {
     /// The text built, and the value it computes from the values one
     /// evaluation wrote into it could not be computed: a node failed on
     /// a value that reached it while the program ran, as a comprehension
-    /// source over a value that moves from cycle to cycle evaluates it
+    /// source over a value that moves from cycle to cycle, or a `where`
+    /// predicate over a tuple's elements, evaluates it
     /// (`to_i64({n})` with `n` past `i64::MAX`;
     /// [`eval_bound_expr_for`] over
     /// [`BoundKernels::per_cycle`](BoundKernels)). Another evaluation,
@@ -1321,11 +1322,14 @@ enum BoundEntry {
 enum BoundLocal {
     /// The folded value.
     Folded(crate::ast::Value),
-    /// The kernel, and each `extern` operand's position among the
-    /// expression's operands with the kernel's input index it writes.
+    /// The kernel, each `extern` operand's position among the
+    /// expression's operands with the kernel's input index it writes,
+    /// and the index of the kernel's output `out`, which an evaluation
+    /// pulls by its index rather than by its name.
     Kernel {
         kernel: Box<PolydatKernel>,
         externs: Vec<(usize, usize)>,
+        out: usize,
     },
     /// The kernel is taken out by an evaluation, which puts it back in
     /// this entry when it ends whole; one that panics leaves this, and
@@ -1644,8 +1648,12 @@ pub(crate) fn eval_operands_for(
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<(Value, BoundLocal), EmbeddingError> {
-            let (mut kernel, externs) = match local {
-                Some(BoundLocal::Kernel { kernel, externs }) => (kernel, externs),
+            let (mut kernel, externs, out) = match local {
+                Some(BoundLocal::Kernel {
+                    kernel,
+                    externs,
+                    out,
+                }) => (kernel, externs, out),
                 Some(BoundLocal::Folded(_) | BoundLocal::Taken) => {
                     unreachable!("a folded value is returned above, and no taken entry is taken")
                 }
@@ -1670,7 +1678,10 @@ pub(crate) fn eval_operands_for(
                                 (i, index)
                             })
                             .collect();
-                        (kernel, externs)
+                        let out = kernel.program().output_index("out").unwrap_or_else(|| {
+                            unreachable!("the program of `out := …` has the output `out`")
+                        });
+                        (kernel, externs, out)
                     }
                 },
             };
@@ -1682,8 +1693,15 @@ pub(crate) fn eval_operands_for(
                         message: e.to_string(),
                     })?;
             }
-            let value = kernel.pull_ref("out").clone();
-            Ok((value, BoundLocal::Kernel { kernel, externs }))
+            let value = kernel.pull_ref_at(out).clone();
+            Ok((
+                value,
+                BoundLocal::Kernel {
+                    kernel,
+                    externs,
+                    out,
+                },
+            ))
         },
     ));
     match result {
@@ -1858,6 +1876,56 @@ fn bound_entry(
     Ok(entry)
 }
 
+/// Build the program an expression evaluated per cycle
+/// ([`BoundKernels::per_cycle`]) runs over operands of the types
+/// `operands` declares, before any value is known: what a comprehension
+/// predicate's expression is built into when the comprehension is built,
+/// so a text that is no expression, calls an unknown node, or has a type
+/// error over operands of those types is refused then rather than by
+/// the first tuple that reaches it. The program is kept in the process's
+/// cache under the key the first evaluation over values of those types
+/// reads, so that evaluation builds nothing.
+///
+/// An expression with an operand that stands where a literal and a wire
+/// differ ([`literal_reads`](crate::dsl::call::literal_reads)) builds a
+/// program per value of that operand, and none here; so does one with
+/// no operand, which [`eval_const_expr_for`] evaluates.
+pub(crate) fn prepare_bound_expr(
+    text: &str,
+    operands: &[(String, crate::ast::PortType)],
+    ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+) -> Result<(), EmbeddingError> {
+    use crate::ast::PortType;
+    if operands.is_empty() {
+        return Ok(());
+    }
+    // No value is known: each operand stands as None, which only the
+    // literals of the operands a constant reads would read.
+    let values: Vec<(String, crate::ast::Value)> = operands
+        .iter()
+        .map(|(name, _)| (name.clone(), crate::ast::Value::None))
+        .collect();
+    let bound = BoundRef {
+        text,
+        operands: &values,
+    };
+    if let LiteralOperands::Read(read) = literal_operands(&bound, OperandForm::Extern) {
+        let literal = |name: &str, ty: PortType| {
+            matches!(ty, PortType::U64 | PortType::F64 | PortType::Str)
+                && (read.constant.iter().any(|n| n == name)
+                    || (ty == PortType::U64 && read.negated.iter().any(|n| n == name)))
+        };
+        if operands.iter().any(|(name, ty)| literal(name, *ty)) {
+            return Ok(());
+        }
+    }
+    let tags: Box<[OperandTag]> = operands
+        .iter()
+        .map(|(_, ty)| OperandTag::Extern(*ty))
+        .collect();
+    bound_entry(&bound, &tags, ledger).map(|_| ())
+}
+
 /// Build the program of [`eval_bound_expr_for`]: each operand `tags`
 /// makes a literal substituted in the parsed program, and an `extern`
 /// declared for each other.
@@ -1887,9 +1955,15 @@ fn build_bound_expr(
     let at = lexer::Span::new(1, 1);
     let declarations = externs.iter().map(|&i| {
         let (name, value) = &bound.operands[i];
+        // The type its tag declares, which a program built before any
+        // value is known ([`prepare_bound_expr`]) is all it has.
+        let typ = match tags.get(i) {
+            Some(OperandTag::Extern(ty)) => *ty,
+            _ => extern_type(value),
+        };
         Statement::ExternPort(ExternPort {
             name: name.clone(),
-            typ: extern_type(value).to_keyword().to_string(),
+            typ: typ.to_keyword().to_string(),
             default: None,
             span: at,
         })
@@ -3126,6 +3200,33 @@ impl Compiler {
         .map_err(|e| format!("`{statement}` at {span}: {e}"))
     }
 
+    /// Build the predicates of a comprehension statement written in this
+    /// compiler's scope over the types of the names they read: each
+    /// element its type in `elements`, each other name its wire's in
+    /// `outer_type` ([`PredicateKernels::prepare`](crate::iteration::comprehension::runtime::PredicateKernels::prepare)).
+    /// A predicate expression that calls an unknown node, or has a type
+    /// error over those types, is the statement's error, refused when
+    /// the program is built (comprehension_forms.md §10.7.0).
+    pub(super) fn prepare_predicates(
+        &self,
+        statement: &str,
+        span: super::lexer::Span,
+        predicates: &crate::iteration::comprehension::runtime::PredicateKernels,
+        elements: &[(String, crate::ast::PortType)],
+        outer_type: &dyn Fn(&str) -> Option<crate::ast::PortType>,
+    ) -> Result<(), String> {
+        let type_of = |name: &str| {
+            elements
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, ty)| *ty)
+                .or_else(|| outer_type(name))
+        };
+        predicates
+            .prepare(&type_of, &self.ledger)
+            .map_err(|e| format!("`{statement}` at {span}: {e}"))
+    }
+
     /// The names this compiler's scope has that a refused name may be
     /// near: its inputs and its bindings, as
     /// [`Self::check_statement_names`] suggests from, filtered by `has`.
@@ -4205,6 +4306,18 @@ impl Compiler {
                 |name: &str| outer_type(name).and_then(super::traversal::reference_element);
             let elements = element_types(&comprehension, &mut probe, &reference)
                 .map_err(|e| format!("`for {}` at {}: {e}", f.source.to_text(), f.span))?;
+            // The predicates are built with the traversal, over the
+            // elements' and the scope's types (comprehension_forms.md
+            // §10.7.0).
+            let predicates =
+                crate::iteration::comprehension::runtime::PredicateKernels::of(&comprehension);
+            self.prepare_predicates(
+                &format!("for {}", f.source.to_text()),
+                f.span,
+                &predicates,
+                &elements,
+                &outer_type,
+            )?;
             // An outer const known when the program is built is declared
             // in the body as itself rather than cascaded.
             let known = |name: &str| self.known_const_expr(name);
@@ -4348,6 +4461,7 @@ impl Compiler {
                 cascade,
                 program: child_kernel.program().clone(),
                 body: std::sync::Arc::new(body),
+                predicates: std::sync::Arc::new(predicates),
             });
         }
         Ok(out)

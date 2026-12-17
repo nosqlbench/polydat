@@ -319,14 +319,99 @@ pub fn evaluate_indexed(
 /// ([`BoundKernels::per_cycle`](crate::dsl::compile::BoundKernels::per_cycle)),
 /// so an operand that moves from one evaluation to the next builds the
 /// expression's program once per process, not once per value.
+///
+/// Each filter's predicate is evaluated in `predicates`, which the caller
+/// keeps across evaluations of `comp` ([`PredicateKernels`]): an
+/// expression of a predicate then writes its operands into a kernel an
+/// earlier tuple or evaluation built and pulls.
 pub(crate) fn evaluate_indexed_per_cycle(
     comp: &Validated,
     scope: &dyn Lookup,
+    predicates: &PredicateKernels,
 ) -> Result<IndexedTuples, RuntimeError> {
     let comp = comp.tree();
     let mut state = EvalState::new(comp, scope, KernelForm::PerCycle);
+    state.predicates = Some(predicates);
     let (node, _) = state.index_node(comp, &[])?;
     Ok(IndexedTuples { node })
+}
+
+/// The predicates of a comprehension's filters, each parsed once and
+/// evaluated per cycle ([`CompiledPredicate::per_cycle`]), kept by an
+/// owner that evaluates the comprehension again and again: a fold's
+/// program ([`SourceKernels`]), a `for` statement's traversal, a tile's
+/// projection. Each predicate's expressions are built once, over
+/// operands of their types, and evaluated in kernels the predicate keeps
+/// across tuples and across evaluations, one per expression; an
+/// evaluation takes a kernel out while it evaluates, so two threads (two
+/// fibers over one program) evaluating through one set each use a kernel
+/// of their own, and a kernel is never used by two evaluations at once.
+/// A clone holds no kernel of the original's.
+///
+/// Two filters with the same text share one predicate, which evaluates
+/// them alike.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PredicateKernels {
+    predicates: Vec<CompiledPredicate>,
+}
+
+impl PredicateKernels {
+    /// A predicate for each filter of `comp`, holding no kernel yet.
+    pub(crate) fn of(comp: &Comprehension) -> Self {
+        let mut texts: Vec<&str> = Vec::new();
+        filter_texts(comp, &mut texts);
+        PredicateKernels {
+            predicates: texts
+                .into_iter()
+                .map(CompiledPredicate::per_cycle)
+                .collect(),
+        }
+    }
+
+    /// The predicate of the filter whose text is `text`.
+    fn get(&self, text: &str) -> Option<&CompiledPredicate> {
+        self.predicates.iter().find(|p| p.text() == text)
+    }
+
+    /// Build each predicate's expressions over operands of the types
+    /// `type_of` gives the names they read
+    /// ([`CompiledPredicate::prepare`]): what the build does when it
+    /// builds a comprehension a program evaluates, so a predicate
+    /// expression that calls an unknown node, or has a type error over
+    /// its operands' types, is refused then, naming the predicate.
+    pub(crate) fn prepare(
+        &self,
+        type_of: &dyn Fn(&str) -> Option<crate::ast::PortType>,
+        ledger: &std::sync::Arc<crate::kernel::CompileLedger>,
+    ) -> Result<(), String> {
+        for predicate in &self.predicates {
+            predicate
+                .prepare(type_of, ledger)
+                .map_err(|e| format!("predicate `{}`: {e}", predicate.text()))?;
+        }
+        Ok(())
+    }
+}
+
+/// The text of each filter of `c`, once each, in tree order.
+fn filter_texts<'a>(c: &'a Comprehension, out: &mut Vec<&'a str>) {
+    match c {
+        Comprehension::Clause { .. } => {}
+        Comprehension::Cartesian { children }
+        | Comprehension::Zip { children, .. }
+        | Comprehension::Union { children } => {
+            for child in children {
+                filter_texts(child, out);
+            }
+        }
+        Comprehension::Filter { child, predicate } => {
+            if !out.contains(&predicate.as_str()) {
+                out.push(predicate);
+            }
+            filter_texts(child, out);
+        }
+        Comprehension::Order { child, .. } => filter_texts(child, out),
+    }
 }
 
 /// [`evaluate_indexed`], each leaf clause's source expressions evaluated
@@ -345,6 +430,7 @@ pub(crate) fn evaluate_indexed_kept(
 ) -> Result<IndexedTuples, RuntimeError> {
     let comp = comp.tree();
     let mut state = EvalState::new_kept(comp, scope, kept);
+    state.predicates = Some(&kept.predicates);
     let (node, _) = state.index_node(comp, &[])?;
     Ok(IndexedTuples { node })
 }
@@ -368,6 +454,9 @@ pub(crate) fn evaluate_indexed_kept(
 pub(crate) struct SourceKernels {
     leaves: Vec<crate::dsl::compile::BoundKernels>,
     resolved: Vec<Option<ResolvedSource>>,
+    /// The comprehension's filters' predicates, kept with their kernels
+    /// across evaluations as the sources' are.
+    pub(crate) predicates: PredicateKernels,
 }
 
 impl SourceKernels {
@@ -404,6 +493,7 @@ impl SourceKernels {
                 .map(|_| crate::dsl::compile::BoundKernels::per_cycle())
                 .collect(),
             resolved,
+            predicates: PredicateKernels::of(comp.tree()),
         }
     }
 }
@@ -1177,6 +1267,11 @@ struct EvalState<'a> {
     /// tuple of the axes before it; the index-addressed evaluator
     /// evaluates an independent axis once, which stands for that many.
     mult: usize,
+    /// The filters' predicates its caller keeps across evaluations
+    /// ([`PredicateKernels`]); without them each filter parses its
+    /// predicate for this evaluation, its expressions' operands written
+    /// as `form` says.
+    predicates: Option<&'a PredicateKernels>,
 }
 
 impl<'a> EvalState<'a> {
@@ -1189,6 +1284,7 @@ impl<'a> EvalState<'a> {
             leaves: Vec::new(),
             kernels: LeafKernels::Own(Vec::new()),
             mult: 1,
+            predicates: None,
         };
         state.enumerate_leaves(comp);
         state
@@ -1204,6 +1300,7 @@ impl<'a> EvalState<'a> {
             leaves: Vec::new(),
             kernels: LeafKernels::Kept(kept),
             mult: 1,
+            predicates: None,
         };
         state.enumerate_leaves(comp);
         if kept.leaves.len() != state.leaves.len() {
@@ -1265,6 +1362,22 @@ impl<'a> EvalState<'a> {
             Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
                 self.enumerate_leaves(child);
             }
+        }
+    }
+}
+
+impl<'a> EvalState<'a> {
+    /// The predicate of the filter whose text is `text`: the one its
+    /// caller keeps, or, where it keeps none, one parsed for this
+    /// evaluation, its expressions' operands written as the evaluation's
+    /// form says ([`KernelForm`]).
+    fn predicate(&self, text: &str) -> std::borrow::Cow<'a, CompiledPredicate> {
+        match self.predicates.and_then(|kept| kept.get(text)) {
+            Some(predicate) => std::borrow::Cow::Borrowed(predicate),
+            None => std::borrow::Cow::Owned(match self.form {
+                KernelForm::Literal => CompiledPredicate::new(text),
+                KernelForm::PerCycle => CompiledPredicate::per_cycle(text),
+            }),
         }
     }
 }
@@ -1400,7 +1513,7 @@ impl EvalState<'_> {
                 // their positions in the filter's input (§5 V5).
                 if let Some((child, predicate)) = ranked_filter(child, *strategy) {
                     let inner = self.evaluate_node(child, prefix)?;
-                    let predicate = CompiledPredicate::new(predicate);
+                    let predicate = self.predicate(predicate);
                     let mut survivors = Vec::new();
                     for (p, tuple) in inner.tuples.iter().enumerate() {
                         if predicate.keeps(tuple, self.scope)? {
@@ -1693,7 +1806,7 @@ impl EvalState<'_> {
         input: EvaluatedNode,
         predicate: &str,
     ) -> Result<EvaluatedNode, RuntimeError> {
-        let predicate = CompiledPredicate::new(predicate);
+        let predicate = self.predicate(predicate);
         let mut out = Vec::with_capacity(input.tuples.len());
         for tuple in input.tuples {
             if predicate.keeps(&tuple, self.scope)? {
@@ -1979,7 +2092,7 @@ impl EvalState<'_> {
                 // A filter keeps the tuples that pass; which ones is
                 // known only by testing each, so its output holds them.
                 let (inner, _) = self.index_node(child, prefix)?;
-                let predicate = CompiledPredicate::new(predicate);
+                let predicate = self.predicate(predicate);
                 let mut kept = Vec::new();
                 let mut tuple = RuntimeTuple::new();
                 for i in 0..inner.len() {
@@ -2010,7 +2123,7 @@ impl EvalState<'_> {
                 // sized by the survivors.
                 if let Some((child, predicate)) = ranked_filter(child, *strategy) {
                     let (inner, index_fn) = self.index_node(child, prefix)?;
-                    let predicate = CompiledPredicate::new(predicate);
+                    let predicate = self.predicate(predicate);
                     let mut survivors = Vec::new();
                     let mut tuple = RuntimeTuple::new();
                     for p in 0..inner.len() {

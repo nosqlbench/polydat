@@ -6,7 +6,8 @@
 //! A suite is a set of groups, each a program and the engines to run it
 //! on, read from TOML or taken from the built-in suite (the engine
 //! ladder graph, a graph of conversions, a graph of folds over list
-//! sources and a graph of folds over sources that move every cycle).
+//! sources, a graph of folds over sources that move every cycle and a
+//! graph of folds that filter their tuples with a `where` predicate).
 //! Every rung, one group on
 //! one engine, runs through the surface a host uses: an `Assigner`
 //! bound to the cycle coordinate and the measured outputs on a
@@ -346,6 +347,23 @@ tail := fold(for x in vec_tail(vals, 3 + cycle % 2), f64_add(_, _), c)
 slice := fold(for x in vals[(cycle % 2)..4], f64_add(_, _), c)
 ";
 
+/// A graph of folds whose comprehension filters its tuples with a
+/// `where` predicate the language evaluates: over a list wire, one
+/// predicate reading the element alone and one reading the element and
+/// a value that moves every cycle, each folded with a starting value
+/// that moves every cycle. Each predicate's expression is built once,
+/// when the program is built, and each tuple writes its operands into
+/// its kernel and pulls; one that built the expression again for each
+/// value it saw, or kept no kernel across evaluations, would cost
+/// several times as much.
+const PREDICATE_FOLDS: &str = "input cycle: u64
+extern vals: vec_f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
+c := to_f64(cycle % 1000)
+t := to_f64(cycle % 4)
+kept := fold(for x in vals where {x} * 2.0 > 5.0, f64_add(_, _), c)
+moved := fold(for x in vals where {x} - {t} > 0.5, f64_add(_, _), c)
+";
+
 /// The suite that runs without `--config`.
 fn builtin_suite() -> Suite {
     Suite {
@@ -393,6 +411,16 @@ fn builtin_suite() -> Suite {
                 source: Some(MOVING_FOLDS.into()),
                 engines: default_engines(),
                 outputs: ["tail", "slice"].map(String::from).to_vec(),
+                inputs: BTreeMap::new(),
+                cycle: default_cycle(),
+            },
+            Group {
+                name: "predicate_folds".into(),
+                program: None,
+                generate: None,
+                source: Some(PREDICATE_FOLDS.into()),
+                engines: default_engines(),
+                outputs: ["kept", "moved"].map(String::from).to_vec(),
                 inputs: BTreeMap::new(),
                 cycle: default_cycle(),
             },
@@ -1217,7 +1245,7 @@ mod tests {
     fn the_builtin_suite_round_trips_through_toml() {
         let text = toml::to_string_pretty(&builtin_suite()).unwrap();
         let back: Suite = toml::from_str(&text).unwrap();
-        assert_eq!(back.groups.len(), 4);
+        assert_eq!(back.groups.len(), 5);
         assert_eq!(back.groups[0].name, "ladder");
         assert_eq!(back.groups[0].inputs.len(), 2);
         assert_eq!(back.settings.rounds, default_rounds());

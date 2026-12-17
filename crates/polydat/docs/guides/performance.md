@@ -333,8 +333,11 @@ functions, and no test fails if a change or a new toolchain undoes one:
 every engine still agrees, more slowly. `cargo xtask perf-guard` builds
 the release binary, runs one round of the built-in suite (the engine
 ladder, a graph of conversions, a graph of folds over a list wire
-and a slice of it, and a graph of folds over a tail and a slice of it
-as long as the cycle says, each on all four engines), and fails when
+and a slice of it, a graph of folds over a tail and a slice of it
+as long as the cycle says, and a graph of folds over a list wire
+filtered by a `where` predicate, one reading the element alone and one
+the element and a value that moves every cycle, each on all four
+engines), and fails when
 a rung's instructions per cycle rise more than 0.15% above this host's
 baseline in `xtask/perf_guard_baseline.json`, naming each rung that rose.
 The counts repeat exactly, so the tolerance only absorbs an instruction
@@ -390,6 +393,28 @@ cycle on the interpreter, the closure tier, native and pure native:
 
 The `moving_folds` group of the drift guard holds the two rows that read
 the cycle.
+
+A `where` predicate a program evaluates builds each expression the
+language evaluates once, when the comprehension is built, over its
+operands' types, and the comprehension's owner keeps its kernel, so a
+tuple writes the operands and pulls (comprehension_forms.md §10.7.0).
+Measured the same way:
+
+| Fold over | Each operand a literal, a predicate per evaluation | Each operand a wire, the predicate kept |
+|---|---|---|
+| `vals where {x} * 2.0 > 5.0` | 59,600, 57,400, 56,700, 56,500 | 29,500, 27,200, 26,800, 26,700 |
+| `vals where {x} - {t} > 0.5`, `t` per cycle | 70,200, 68,600, 68,300, 67,700 | 32,400, 30,600, 30,200, 30,100 |
+| `0..100 where {i} % 3 == 0` | 868,000, 874,000, 866,000, 863,000 | 315,000, 319,000, 311,000, 316,000 |
+| 1,000 distinct values `where {x} * 2.0 > 5.0` | 10,660,000, 9,470,000, 9,320,000, 9,330,000 | 5,310,000, 4,230,000, 4,100,000, 4,100,000 |
+| `0..10000 where {i} % 3 == 0` | 2,930,000,000 | 31,300,000 |
+
+The last holds more values than the process's cache of programs, which
+cleared and built a program per value on every cycle. A predicate that
+only compares elements and literals builds nothing, and is no longer
+parsed on each evaluation: `vals where {x} > 2.0` costs 19,600, 17,200,
+16,900 and 16,700, where it cost 24,100, 21,600, 21,100 and 20,900,
+about 600 instructions a tuple over the fold with no predicate. The
+`predicate_folds` group of the drift guard holds the first two rows.
 
 ### The cone spectrum, 2026-09-24
 

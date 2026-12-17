@@ -673,14 +673,14 @@ pub fn open_traversal(
         captured.push((name, value));
     }
     let scope = Layered::new(&captured, &cascaded);
-    let tuples = evaluate_indexed_per_cycle(&traversal.comprehension, &scope).map_err(|error| {
-        crate::kernel::TraverseError::Comprehension {
-            source: traversal.source_text.clone(),
-            line: traversal.span.line,
-            col: traversal.span.col,
-            error,
-        }
-    })?;
+    let tuples =
+        evaluate_indexed_per_cycle(&traversal.comprehension, &scope, &traversal.predicates)
+            .map_err(|error| crate::kernel::TraverseError::Comprehension {
+                source: traversal.source_text.clone(),
+                line: traversal.span.line,
+                col: traversal.span.col,
+                error,
+            })?;
     Ok(TraversalStream {
         traversal,
         tuples,
