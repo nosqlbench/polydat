@@ -366,26 +366,76 @@ impl FoldProgram {
         for (slot, init) in out.iter_mut().zip(&inputs[..acc_len]) {
             *slot = init.clone();
         }
-        if !tuples.is_empty() {
-            let cascade = &inputs[reads_end..];
-            let typed_from = match self.rounds_program_on(engine) {
-                Some((program, on)) => {
-                    self.fold_rounds(&program, on, engine, cascade, &tuples, bodies, out)
-                }
-                None => Some(0),
-            };
-            if let Some(from) = typed_from {
-                let program = self.body_program_on(engine);
-                bodies.with_indexed(&program, engine, |kernel, ports| {
-                    let ports = ports
-                        .get_or_insert_with(|| Box::new(FoldPorts::new(self.port_indices(kernel))));
-                    // A typed fold may leave an input a round writes with
-                    // no value, on a kernel that also runs rounds.
-                    ports.seeded = false;
-                    self.put_cascade(kernel, &ports.indices, cascade);
-                    self.typed_tuples(kernel, &ports.indices, &tuples, from, true, out);
-                });
+        self.fold_tuples(
+            &tuples,
+            &inputs[reads_end..],
+            engine,
+            &mut Bodies::Shared(bodies),
+            out,
+        );
+    }
+
+    /// The tuples of the fold's comprehension evaluated over `reads`, the
+    /// values of the names it reads, in [`Self::reads`]' order.
+    pub(crate) fn tuples_of(&self, reads: &[Value]) -> IndexedTuples {
+        let scope = FoldScope {
+            reads: &self.reads,
+            values: reads,
+            ledger: &self.body.ledger,
+        };
+        evaluate_indexed(&self.comprehension, &scope)
+            .unwrap_or_else(|e| panic!("{}: the source failed: {e}", self.label))
+    }
+
+    /// Fold `tuples`, the tuples of the fold's comprehension, into `out`,
+    /// which holds the starting accumulator, with the enclosing scope's
+    /// wires `cascade`, on `engine`, in the body kernels `session` holds
+    /// open: [`Self::fold_from`] for an owner that runs the fold again and
+    /// again and has its tuples already, a carried fold
+    /// (carried_folds.md §3.3). The accumulator after the last tuple is
+    /// left as the step answered it, as [`Self::fold_from`] leaves it.
+    pub(crate) fn fold_carried(
+        &self,
+        tuples: &IndexedTuples,
+        cascade: &[Value],
+        engine: crate::Engine,
+        session: &mut FoldSession,
+        out: &mut [Value],
+    ) {
+        self.fold_tuples(tuples, cascade, engine, &mut Bodies::Held(session), out);
+    }
+
+    /// Fold `tuples` into `out`, which holds the starting accumulator:
+    /// as rounds where the body runs so, and over typed values from the
+    /// first tuple the rounds do not fold.
+    fn fold_tuples(
+        &self,
+        tuples: &IndexedTuples,
+        cascade: &[Value],
+        engine: crate::Engine,
+        bodies: &mut Bodies<'_>,
+        out: &mut [Value],
+    ) {
+        if tuples.is_empty() {
+            return;
+        }
+        let typed_from = match bodies.rounds_program(self, engine) {
+            Some((program, on)) => {
+                self.fold_rounds(&program, on, engine, cascade, tuples, bodies, out)
             }
+            None => Some(0),
+        };
+        if let Some(from) = typed_from {
+            let program = bodies.typed_program(self, engine);
+            bodies.with(&program, engine, |kernel, ports| {
+                let ports = ports
+                    .get_or_insert_with(|| Box::new(FoldPorts::new(self.port_indices(kernel))));
+                // A typed fold may leave an input a round writes with
+                // no value, on a kernel that also runs rounds.
+                ports.seeded = false;
+                self.put_cascade(kernel, &ports.indices, cascade);
+                self.typed_tuples(kernel, &ports.indices, tuples, from, true, out);
+            });
         }
     }
 
@@ -570,11 +620,11 @@ impl FoldProgram {
         engine: crate::Engine,
         cascade: &[Value],
         tuples: &IndexedTuples,
-        bodies: &mut BodyKernels,
+        bodies: &mut Bodies<'_>,
         out: &mut [Value],
     ) -> Option<u64> {
         let mut typed_from = Some(0);
-        bodies.with_indexed(program, on, |kernel, ports| {
+        bodies.with(program, on, |kernel, ports| {
             let ports =
                 ports.get_or_insert_with(|| Box::new(FoldPorts::new(self.port_indices(kernel))));
             if ports.rounds.is_none() {
@@ -877,6 +927,146 @@ impl FoldPorts {
         }
     }
 }
+
+/// Where a fold finds the body kernels it runs in: an evaluating
+/// state's set, keyed by program ([`BodyKernels`]), or the ones a
+/// [`FoldSession`] holds open for one fold.
+pub(crate) enum Bodies<'a> {
+    Shared(&'a mut BodyKernels),
+    Held(&'a mut FoldSession),
+}
+
+impl Bodies<'_> {
+    /// The body program the fold runs as rounds on `engine`, and the
+    /// engine they run on ([`FoldProgram::rounds_program_on`]); a
+    /// session resolves it once.
+    fn rounds_program(
+        &mut self,
+        fold: &FoldProgram,
+        engine: crate::Engine,
+    ) -> Option<(Arc<dyn KernelProgram>, crate::Engine)> {
+        match self {
+            Bodies::Shared(_) => fold.rounds_program_on(engine),
+            Bodies::Held(session) => {
+                session.on(engine);
+                session
+                    .rounds
+                    .get_or_insert_with(|| fold.rounds_program_on(engine))
+                    .clone()
+            }
+        }
+    }
+
+    /// The body program the fold runs over typed values on `engine`
+    /// ([`FoldProgram::body_program_on`]); a session resolves it once.
+    fn typed_program(
+        &mut self,
+        fold: &FoldProgram,
+        engine: crate::Engine,
+    ) -> Arc<dyn KernelProgram> {
+        match self {
+            Bodies::Shared(_) => fold.body_program_on(engine),
+            Bodies::Held(session) => {
+                session.on(engine);
+                session
+                    .typed
+                    .get_or_insert_with(|| fold.body_program_on(engine))
+                    .clone()
+            }
+        }
+    }
+
+    /// Run `f` over the kernel of `program` and the fold's ports on it,
+    /// the kernel created on first use.
+    fn with<R>(
+        &mut self,
+        program: &Arc<dyn KernelProgram>,
+        engine: crate::Engine,
+        f: impl FnOnce(&mut dyn crate::kernel::Kernel, &mut Option<Box<FoldPorts>>) -> R,
+    ) -> R {
+        match self {
+            Bodies::Shared(bodies) => bodies.with_indexed(program, engine, f),
+            Bodies::Held(session) => {
+                let at = match session
+                    .kernels
+                    .iter()
+                    .position(|h| Arc::ptr_eq(&h.program, program))
+                {
+                    Some(at) => at,
+                    None => {
+                        session.kernels.push(HeldBody {
+                            program: program.clone(),
+                            kernel: program.clone().create_uninitialized(),
+                            ports: None,
+                        });
+                        session.kernels.len() - 1
+                    }
+                };
+                let held = &mut session.kernels[at];
+                f(&mut *held.kernel, &mut held.ports)
+            }
+        }
+    }
+}
+
+/// One body kernel a [`FoldSession`] holds, with the fold's ports on it.
+struct HeldBody {
+    /// Pins the program the kernel was made from.
+    program: Arc<dyn KernelProgram>,
+    kernel: Box<dyn crate::kernel::Kernel>,
+    ports: Option<Box<FoldPorts>>,
+}
+
+/// One fold's body programs and kernels, resolved once and held open by
+/// the one owner that runs the fold again and again: a carried fold's
+/// state (`kernel::stream`), whose every write folds a few tuples. A
+/// write then finds them with no lock taken and no lookup by name or
+/// hash ([`FoldProgram::fold_carried`]).
+///
+/// A clone is a new, empty session, as a clone of [`BodyKernels`] is:
+/// its kernels are a cache, made again on first use.
+#[derive(Default)]
+pub(crate) struct FoldSession {
+    /// The engine the programs below were resolved for.
+    engine: Option<crate::Engine>,
+    rounds: Option<Option<(Arc<dyn KernelProgram>, crate::Engine)>>,
+    typed: Option<Arc<dyn KernelProgram>>,
+    kernels: Vec<HeldBody>,
+}
+
+impl FoldSession {
+    /// Forget what was resolved for another engine than `engine`.
+    #[inline]
+    fn on(&mut self, engine: crate::Engine) {
+        if self.engine != Some(engine) {
+            *self = FoldSession {
+                engine: Some(engine),
+                ..FoldSession::default()
+            };
+        }
+    }
+}
+
+impl Clone for FoldSession {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for FoldSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoldSession")
+            .field("kernels", &self.kernels.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the kernels are reached only through `&mut self`
+// (`Bodies::with`), which the owning state holds exclusively; a clone is
+// a new, empty session and `Debug` reads a length. A session shared
+// across threads behind a `&` is therefore never used from more than one
+// thread, as for `BodyKernels`.
+unsafe impl Sync for FoldSession {}
 
 /// Where each round of a fold writes and reads on one body kernel
 /// ([`FoldProgram::fold_rounds`]), and the buffers the rounds use, kept

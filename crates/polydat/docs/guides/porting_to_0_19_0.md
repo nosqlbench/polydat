@@ -148,7 +148,13 @@ Nothing that compiled under 0.18.0 stops compiling.
   the cascade, and an ended stream refuses writes until `reset_inputs`,
   which empties every stream. A failing step refuses the whole write,
   which writes nothing. A fork copies its kernel's streams. Issue #3's
-  rule over a stream is `examples/streams_windowed_rule.polydat`.
+  rule over a stream is `examples/streams_windowed_rule.polydat`. An
+  append of one element costs the fold's step for it and a fixed part
+  of a few thousand instructions, mostly the puts of the stream's slots:
+  each carry keeps its body kernels and constants open across appends,
+  the kept lists are views of a buffer the stream appends to in place,
+  so a list a reader holds stays as it read it, and a warm append
+  allocates nothing (carried_folds.md §4.1, §6.1, §14).
 - **Shared streams across kernels** ([carried_folds.md](../design/carried_folds.md)
   §3.10.2, §3.11, §3.13; [scope_model.md](../design/scope_model.md)
   §6.3; the examples `examples/streams_shared.polydat`,

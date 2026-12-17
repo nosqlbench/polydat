@@ -447,6 +447,77 @@ impl IndexedTuples {
         }
     }
 
+    /// The tuples of a zip of `lists`, each a list value of one carrier
+    /// or of strings, all of one length: the tuple at `i` holds each
+    /// list's element at `i`, in the order the lists are given, as a
+    /// comprehension that reads each list by name and zips the reads
+    /// yields them (`for (a, b) in (xs, ys)`). The elements are read from
+    /// the lists when asked for, so nothing is copied, and for one list
+    /// nothing is allocated. The tuples have no names: a consumer reads
+    /// them by position ([`Self::values_at`], [`Self::carrier_bits_at`]),
+    /// as a carried fold does (`kernel::stream`).
+    ///
+    /// # Panics
+    ///
+    /// When `lists` is empty, or a list is of no such type or of another
+    /// length than the first.
+    pub(crate) fn of_lists(mut lists: Vec<Value>) -> Self {
+        if lists.len() == 1 {
+            return Self::of_list(lists.pop().expect("one list"));
+        }
+        assert!(!lists.is_empty(), "a zip of lists reads one at least");
+        let len = typed_len(&lists[0]);
+        for list in &lists {
+            assert!(
+                matches!(
+                    list,
+                    Value::VecU64(_)
+                        | Value::VecI64(_)
+                        | Value::VecF64(_)
+                        | Value::VecBool(_)
+                        | Value::VecStr(_)
+                ) && typed_len(list) == len,
+                "a zip of lists of one length"
+            );
+        }
+        let clause = |list: Value| Indexed::Clause {
+            name: String::new(),
+            values: ClauseValues::Typed(list),
+        };
+        IndexedTuples {
+            node: Indexed::Lockstep {
+                children: lists.into_iter().map(clause).collect(),
+                len,
+            },
+        }
+    }
+
+    /// [`Self::of_lists`] of one list: its elements, one per tuple, with
+    /// nothing allocated.
+    ///
+    /// # Panics
+    ///
+    /// When `list` is no list of one carrier or of strings.
+    pub(crate) fn of_list(list: Value) -> Self {
+        assert!(
+            matches!(
+                list,
+                Value::VecU64(_)
+                    | Value::VecI64(_)
+                    | Value::VecF64(_)
+                    | Value::VecBool(_)
+                    | Value::VecStr(_)
+            ),
+            "a list of one carrier or of strings"
+        );
+        IndexedTuples {
+            node: Indexed::Clause {
+                name: String::new(),
+                values: ClauseValues::Typed(list),
+            },
+        }
+    }
+
     /// Every tuple, in order.
     pub fn iter(&self) -> impl Iterator<Item = RuntimeTuple> + '_ {
         (0..self.len()).filter_map(|i| self.get(i))
@@ -523,6 +594,38 @@ enum ClauseValues {
     },
     /// Any other source's evaluated values.
     List(Vec<Value>),
+    /// The elements of one list value (`Value::VecU64`, `VecI64`,
+    /// `VecF64`, `VecBool` or `VecStr`), each read from the list at its
+    /// position: what a list read by name yields, with no value made
+    /// per element until one is asked for ([`IndexedTuples::of_lists`]).
+    Typed(Value),
+}
+
+/// The element at `i` of `list`, a list value [`ClauseValues::Typed`]
+/// holds, as the value a list read yields for it.
+#[inline]
+fn typed_at(list: &Value, i: usize) -> Value {
+    match list {
+        Value::VecU64(v) => Value::U64(v[i]),
+        Value::VecI64(v) => Value::I64(v[i]),
+        Value::VecF64(v) => Value::F64(v[i]),
+        Value::VecBool(v) => Value::Bool(v[i]),
+        Value::VecStr(v) => Value::Str(v[i].clone()),
+        _ => unreachable!("a typed clause holds a list of one carrier or of strings"),
+    }
+}
+
+/// How many elements `list`, a list value [`ClauseValues::Typed`]
+/// holds, has.
+fn typed_len(list: &Value) -> u64 {
+    (match list {
+        Value::VecU64(v) => v.len(),
+        Value::VecI64(v) => v.len(),
+        Value::VecF64(v) => v.len(),
+        Value::VecBool(v) => v.len(),
+        Value::VecStr(v) => v.len(),
+        _ => 0,
+    }) as u64
 }
 
 /// The values of one integer range, as [`IndexedTuples::range_values`]
@@ -555,6 +658,7 @@ impl ClauseValues {
         match self {
             ClauseValues::Range { len, .. } => *len,
             ClauseValues::List(values) => values.len() as u64,
+            ClauseValues::Typed(list) => typed_len(list),
         }
     }
 
@@ -581,6 +685,29 @@ impl ClauseValues {
             ClauseValues::List(values) => {
                 crate::compile::fold::carrier_bits(ty, &values[i as usize])
             }
+            // A number read from its list as `carrier_bits` reads the
+            // value a list read yields for it; a string is no carrier.
+            ClauseValues::Typed(list) => {
+                let i = i as usize;
+                match (list, ty) {
+                    (Value::VecF64(v), PortType::F64) => Some(v[i].to_bits()),
+                    (Value::VecBool(v), PortType::Bool) => Some(u64::from(v[i])),
+                    (
+                        Value::VecI64(v),
+                        PortType::I64 | PortType::I8 | PortType::I16 | PortType::I32,
+                    ) => Some(v[i] as u64),
+                    (
+                        Value::VecU64(v),
+                        PortType::U64
+                        | PortType::U32
+                        | PortType::U16
+                        | PortType::U8
+                        | PortType::F32
+                        | PortType::F16,
+                    ) => Some(v[i]),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -592,6 +719,7 @@ impl ClauseValues {
                 crate::iteration::comprehension::eval_source::int_range_value(*kind, *lo, *step, i)
             }
             ClauseValues::List(values) => values[i as usize].clone(),
+            ClauseValues::Typed(list) => typed_at(list, i as usize),
         }
     }
 }

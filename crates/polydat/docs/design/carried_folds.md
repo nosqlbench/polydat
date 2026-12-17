@@ -2261,14 +2261,38 @@ above:
   reference seal holds the other half, that no other reference stands
   for one and a host cannot make one (`tests/ui/reference_seal/`). The
   writes answer `()`, and `close_segment_at` the product stream's count.
-- **The kept lists** are put as a new list value at every write that
-  reaches them, `O(keep)`, on every engine; §4.1's in-place publication
-  into a scratch entry is not built.
+- **The kept lists** are published in place on every engine, not
+  through §4.1's scratch entry. Each kept column is a window of a buffer
+  the stream owns, of capacity `4 × keep + 16`, whose positions are each
+  written once (`kernel/stream/kept.rs`). An append writes past every
+  written position, and the list a slot is put, and every list a
+  carry's fold reads, is a view of the window (`SliceArc`), which keeps
+  the buffer alive: nothing is copied, and a list a reader holds stays
+  as it read it, whatever appends follow. When the buffer is full the
+  window is copied into another, the full one is kept, and it is reused
+  at the next fill once nothing holds a view of it, so a warm append
+  allocates nothing. A position is claimed by a compare-and-swap before
+  it is written, so a kernel and its fork, which share the window they
+  were forked with, never write one position twice: the one that finds
+  it taken copies its window first. A failed write puts the window back
+  and never writes the positions it wrote again.
 - **Per-element work.** A growing carry folds each batch through the
   fold's rounds or typed fold, as `fold` does. A sliding carry with an
   inverse, a segmented carry whose split reads `acc`, and a split run
   per element, each through a body kernel the stream state keeps, on the
   kernel's engine.
+- **What a write keeps open.** Each carry keeps its body kernels, its
+  rounds program and its split's kernel and ports, resolved at its first
+  write (`FoldSession`, `CarryRun`), and the values of its filled
+  arguments and split constants, pulled at the first write after the
+  state was made or seeded; a write looks nothing up by name or hash. A
+  carry whose comprehension is one clause or a strict zip of clauses,
+  each reading one list by name (every carry the grammar builds), folds
+  tuples made from the kept columns' views directly
+  (`IndexedTuples::of_lists`), with no comprehension evaluated; any
+  other is evaluated over the views. A write saves, to undo a failure,
+  each stream's count and window and each carry's state when the write
+  first reaches it, into storage kept from one write to the next.
 - **A product with no value** (an accumulator with a member that has
   none) is kept in a product stream's lists as the type's zero, since a
   list holds no `None`, and a carry over the product stream folds that
@@ -2279,16 +2303,24 @@ above:
   writes it, so it shares no line a read touches.
 - **Costs** (release build, `instructions:u`, the difference of two runs
   of `streams::measure_appends`, a stream keeping 16, on the
-  interpreter, the closure tier, native and pure native). A growing
-  Welford carry costs about 10,900, 1,500, 370 and 370 per element in a
+  interpreter, the closure tier, native and pure native, each figure
+  with the test's own making of the host's list, about 800). A growing
+  Welford carry costs about 10,900, 1,460, 330 and 330 per element in a
   batch of 1,000, and a sliding Welford with `unstep:` over 16 about
-  52,000, 22,600, 18,600 and 18,600, each element its own step, inverse
-  step and re-anchor; segments of 64 by `n` about 15,500, 6,200, 5,100
-  and 5,000, the split run per element. An append of one element costs
-  about 30,000, 22,000, 21,000 and 21,000 for the growing carry: the
-  copy of the state a failing step restores, the comprehension opened
-  over the batch, and the kept lists and slots put. A program with no
-  stream pays nothing: `xtask perf-guard` shows every rung unchanged.
+  37,800, 7,200, 3,100 and 3,100, each element its own step, inverse
+  step and re-anchor; segments of 64 by `n` about 12,200, 2,800, 1,700
+  and 1,600, the split run per element. An append of one element costs
+  about 15,700, 7,400, 6,100 and 5,900 for the growing carry, 7,900 on
+  native for the sliding one, 10,300 for the segments and 11,300 for
+  segments with a carry over their products. Of the 6,100 on native,
+  the fold of the element and its call are about 1,300, and the puts of
+  the six slots the write reaches (the kept list, the count, the ended
+  flag and three accumulator leaves), each the typed write any extern
+  write makes, about 2,000; a write that reaches more slots (a product
+  stream's lists, count and ended flag, put at every write by the write
+  rule) costs about 330 per slot more. A stream that no fold reads costs
+  about 2,800 per append. A program with no stream pays nothing:
+  `xtask perf-guard` shows every rung unchanged.
 
 What 0.19.0 builds of §3.10.2 and §3.11 (shared streams), and how it
 differs from the text above:
@@ -2340,17 +2372,15 @@ differs from the text above:
   tier, native and pure native, each a whole `pull` or write). A fork's
   clean read of a carry over a `shared` stream costs 541, 564, 564 and
   544 instructions, against 544, 564, 575 and 535 for a read of a plain
-  `shared` register in the same program. The declaring kernel's append
+  `shared` register in the same program. In `streams::measure_appends`
+  (a Welford carry, a stream keeping 16), the declaring kernel's append
   of one element (the lock, the inbox, the cascade, the slot cells'
-  publication) costs about 17,300, 16,100, 15,700 and 15,700, and a
-  writer's append of one element and its commit (the publish and the
-  apply) about 17,000, 16,600, 16,200 and 16,300. On the compiled
-  engines that is 530 to 630 more than the declaring kernel's write,
-  the outbox's push and publish and a second taking of the lock; on the
-  interpreter it is no more. Nearly all of either is the apply, the
-  carries' fold of one element. A fork's read after
-  the declaring kernel's append costs about 1,600 more than the append
-  alone, the refresh of the moved cells.
+  publication) costs about 15,400, 6,200, 5,000 and 5,000, and a
+  writer's append of one element and its commit (the outbox's push, the
+  publish and the apply, a second taking of the lock) about 17,300,
+  8,200, 7,100 and 7,100. A fork's read after the declaring kernel's
+  append costs about 1,600 more than the append alone, the refresh of
+  the moved cells.
 
 What 0.19.0 builds of §3.12 and §3.13 (distributed streams), and how it
 differs from the text above:

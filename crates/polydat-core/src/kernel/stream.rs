@@ -45,9 +45,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::ast::{PortType, SliceArc, Value};
+use crate::iteration::comprehension::runtime::IndexedTuples;
 use crate::kernel::{Kernel, SEAL, SharedCell, WriteError};
-use crate::library::fold::FoldProgram;
+use crate::library::fold::{FoldProgram, FoldSession};
 use crate::library::tile_render::BodyKernels;
+
+mod kept;
+use kept::KeptColumn;
 
 /// Why a stream write was refused ([`WriteError::Stream`]).
 #[non_exhaustive]
@@ -393,23 +397,25 @@ impl StreamDefs {
 }
 
 /// One stream's state in one kernel.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct StreamData {
     count: u64,
     ended: bool,
     /// Per column, the kept elements and those a write has not trimmed
-    /// yet, oldest first: positions `count - kept.len() .. count`.
-    kept: Vec<Vec<Value>>,
+    /// yet, oldest first: positions `count - len .. count`, in a buffer
+    /// the stream appends to in place and publishes views of
+    /// (carried_folds.md §4.1).
+    kept: Vec<KeptColumn>,
 }
 
 impl StreamData {
     fn first_kept(&self) -> u64 {
-        self.count - self.kept.first().map_or(0, |c| c.len()) as u64
+        self.count - self.kept.first().map_or(0, KeptColumn::len) as u64
     }
 }
 
 /// One carry's state in one kernel.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct CarryData {
     /// The accumulator's leaves; `None` before the kernel seeded it.
     acc: Option<Vec<Value>>,
@@ -428,13 +434,131 @@ struct CarryData {
     flushed: bool,
 }
 
+impl Clone for CarryData {
+    fn clone(&self) -> Self {
+        CarryData {
+            acc: self.acc.clone(),
+            start: self.start.clone(),
+            folded: self.folded,
+            prev: self.prev.clone(),
+            first: self.first.clone(),
+            n: self.n,
+            flushed: self.flushed,
+        }
+    }
+}
+
+impl CarryData {
+    /// Copy into `self`, in its own storage, what a write may change of
+    /// `source`: all but the start, which a write sets only for a carry
+    /// it seeds, whose accumulator it leaves unset on a failure. What a
+    /// write saves before it reaches the carry ([`save_carry`]), so a warm
+    /// write allocates nothing for it.
+    fn save_from(&mut self, source: &Self) {
+        self.acc.clone_from(&source.acc);
+        self.folded = source.folded;
+        self.prev.clone_from(&source.prev);
+        self.first.clone_from(&source.first);
+        self.n = source.n;
+        self.flushed = source.flushed;
+    }
+
+    /// Put back what [`Self::save_from`] saved in `saved`.
+    fn restore_from(&mut self, saved: &mut Self) {
+        std::mem::swap(&mut self.acc, &mut saved.acc);
+        self.folded = saved.folded;
+        std::mem::swap(&mut self.prev, &mut saved.prev);
+        std::mem::swap(&mut self.first, &mut saved.first);
+        self.n = saved.n;
+        self.flushed = saved.flushed;
+    }
+}
+
+/// What one carry keeps open across writes, beside its state: its
+/// functions' body kernels, resolved once, and the constants and tuple
+/// shape its writes read, so a write looks nothing up by name or hash.
+/// None of it is state: a clone is empty, and each part is made again
+/// on first use.
+#[derive(Debug, Default)]
+struct CarryRun {
+    /// The step's, the inverse step's and the split's body kernels.
+    fold: FoldSession,
+    unstep: FoldSession,
+    split: Option<SplitRun>,
+    /// The values of the fold's filled arguments and of the `const`s its
+    /// split reads: constants (§3.7), pulled at the first write after the
+    /// state was made or seeded, which is when a `const` may change.
+    cascade: Option<Vec<Value>>,
+    split_consts: Option<Vec<Value>>,
+    /// Per element of the fold's tuple, the index of its source among
+    /// the carry's `sources`, when the comprehension is a read of one
+    /// list or a zip of reads of lists, whose tuples are made from the
+    /// kept columns directly ([`IndexedTuples::of_lists`]); `Some(None)`
+    /// for any other comprehension, which is evaluated over the lists.
+    /// One for the step and one for the inverse step ([`Step`]).
+    clauses: [Option<Option<Vec<usize>>>; 2],
+    /// The tuple the split reads, refilled per element.
+    tuple: Vec<Value>,
+}
+
+impl Clone for CarryRun {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// A split's body kernel and its ports on it, found once.
+struct SplitRun {
+    kernel: Box<dyn Kernel>,
+    cur: Vec<Option<usize>>,
+    prev: Option<Vec<Option<usize>>>,
+    first: Option<Vec<Option<usize>>>,
+    acc: Option<Vec<Option<usize>>>,
+    n: Option<usize>,
+    pos: Option<usize>,
+    consts: Vec<Option<usize>>,
+    output: Option<usize>,
+    /// Whether the body initializes (a `const` of its own), which it
+    /// does before each element.
+    initializes: bool,
+}
+
+impl std::fmt::Debug for SplitRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitRun").finish_non_exhaustive()
+    }
+}
+
+/// What a write reuses from one write to the next: what it saves to
+/// undo a failure, what it reached, and the slot writes it makes. None
+/// of it is state: a clone is empty.
+#[derive(Debug, Default)]
+struct Scratch {
+    saved_streams: Vec<(u64, bool)>,
+    /// Per carry, its state before the write, saved when the write first
+    /// reaches it (`saved_mask`).
+    saved_carries: Vec<CarryData>,
+    saved_mask: Vec<bool>,
+    touched_streams: Vec<bool>,
+    touched_carries: Vec<bool>,
+    writes: Vec<(Owned, Value)>,
+}
+
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// The data of a set of streams and carries: a kernel's own, or a
 /// [`StreamCell`]'s. A clone copies it, with body kernels of its own.
 #[derive(Debug, Clone)]
 struct Data {
     streams: Vec<StreamData>,
     carries: Vec<CarryData>,
+    runs: Vec<CarryRun>,
     bodies: BodyKernels,
+    scratch: Scratch,
 }
 
 impl Data {
@@ -447,11 +571,26 @@ impl Data {
                 .map(|s| StreamData {
                     count: 0,
                     ended: false,
-                    kept: vec![Vec::new(); s.columns.len()],
+                    kept: s
+                        .columns
+                        .iter()
+                        .map(|c| KeptColumn::new(c.ty, s.keep))
+                        .collect(),
                 })
                 .collect(),
             carries: vec![CarryData::default(); defs.carries.len()],
+            runs: vec![CarryRun::default(); defs.carries.len()],
             bodies: BodyKernels::default(),
+            scratch: Scratch::default(),
+        }
+    }
+
+    /// Forget the constants every carry pulled: a seed, which a `const`
+    /// may have changed before.
+    fn forget_constants(&mut self) {
+        for run in &mut self.runs {
+            run.cascade = None;
+            run.split_consts = None;
         }
     }
 }
@@ -511,6 +650,17 @@ struct Slots {
 }
 
 impl Slots {
+    /// The input position of `owned`.
+    #[inline]
+    fn at(&self, owned: Owned) -> usize {
+        match owned {
+            Owned::Kept(s, col) => self.kept[s][col],
+            Owned::Count(s) => self.count[s],
+            Owned::Ended(s) => self.ended[s],
+            Owned::Acc(c, j) => self.acc[c][j],
+        }
+    }
+
     fn of(k: &(impl Kernel + ?Sized), defs: &StreamDefs) -> Result<Self, WriteError> {
         let at = |name: &str| {
             crate::kernel::KernelInternals::input_index(k, SEAL, name).ok_or_else(|| {
@@ -645,21 +795,107 @@ pub(crate) fn list_of(ty: PortType) -> Option<PortType> {
     })
 }
 
-/// The elements of `list`, a list of element type `ty`, as values.
-fn elements_of(list: &Value, ty: PortType) -> Option<Vec<Value>> {
-    Some(match (list, ty) {
-        (Value::VecU64(v), PortType::U64) => v.iter().map(|x| Value::U64(*x)).collect(),
-        (Value::VecI64(v), PortType::I64) => v.iter().map(|x| Value::I64(*x)).collect(),
-        (Value::VecF64(v), PortType::F64) => v.iter().map(|x| Value::F64(*x)).collect(),
-        (Value::VecBool(v), PortType::Bool) => v.iter().map(|x| Value::Bool(*x)).collect(),
-        (Value::VecStr(v), PortType::Str) => v.iter().map(|x| Value::Str(x.clone())).collect(),
+/// How many elements `batch`, a list of element type `ty` or one value
+/// of it, holds; `None` when it is neither.
+fn batch_len(batch: &Value, ty: PortType) -> Option<usize> {
+    Some(match (batch, ty) {
+        (Value::VecU64(v), PortType::U64) => v.len(),
+        (Value::VecI64(v), PortType::I64) => v.len(),
+        (Value::VecF64(v), PortType::F64) => v.len(),
+        (Value::VecBool(v), PortType::Bool) => v.len(),
+        (Value::VecStr(v), PortType::Str) => v.len(),
         (Value::U64(_), PortType::U64)
         | (Value::I64(_), PortType::I64)
         | (Value::F64(_), PortType::F64)
         | (Value::Bool(_), PortType::Bool)
-        | (Value::Str(_), PortType::Str) => vec![list.clone()],
+        | (Value::Str(_), PortType::Str) => 1,
         _ => return None,
     })
+}
+
+/// How many elements an admitted batch holds ([`batch_len`]).
+fn len_of(batch: &Value) -> usize {
+    match batch {
+        Value::VecU64(v) => v.len(),
+        Value::VecI64(v) => v.len(),
+        Value::VecF64(v) => v.len(),
+        Value::VecBool(v) => v.len(),
+        Value::VecStr(v) => v.len(),
+        _ => 1,
+    }
+}
+
+/// An admitted batch as a list: itself, or the list of its one value.
+fn as_list(batch: &Value) -> Value {
+    match batch {
+        Value::U64(x) => Value::VecU64(SliceArc::from_vec(vec![*x])),
+        Value::I64(x) => Value::VecI64(SliceArc::from_vec(vec![*x])),
+        Value::F64(x) => Value::VecF64(SliceArc::from_vec(vec![*x])),
+        Value::Bool(x) => Value::VecBool(SliceArc::from_vec(vec![*x])),
+        Value::Str(x) => Value::VecStr(SliceArc::from_vec(vec![x.clone()])),
+        list => list.clone(),
+    }
+}
+
+/// A writer's appends to one column since its last publish, in the
+/// column's own type.
+#[derive(Debug, Clone)]
+enum Elements {
+    U64(Vec<u64>),
+    I64(Vec<i64>),
+    F64(Vec<f64>),
+    Bool(Vec<bool>),
+    Str(Vec<Arc<str>>),
+}
+
+impl Elements {
+    fn new(ty: PortType) -> Self {
+        match ty {
+            PortType::U64 => Elements::U64(Vec::new()),
+            PortType::I64 => Elements::I64(Vec::new()),
+            PortType::F64 => Elements::F64(Vec::new()),
+            PortType::Bool => Elements::Bool(Vec::new()),
+            _ => Elements::Str(Vec::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Elements::U64(v) => v.len(),
+            Elements::I64(v) => v.len(),
+            Elements::F64(v) => v.len(),
+            Elements::Bool(v) => v.len(),
+            Elements::Str(v) => v.len(),
+        }
+    }
+
+    /// Append an admitted batch of the column's type.
+    fn extend(&mut self, batch: &Value) {
+        match (self, batch) {
+            (Elements::U64(v), Value::VecU64(b)) => v.extend_from_slice(b),
+            (Elements::U64(v), Value::U64(x)) => v.push(*x),
+            (Elements::I64(v), Value::VecI64(b)) => v.extend_from_slice(b),
+            (Elements::I64(v), Value::I64(x)) => v.push(*x),
+            (Elements::F64(v), Value::VecF64(b)) => v.extend_from_slice(b),
+            (Elements::F64(v), Value::F64(x)) => v.push(*x),
+            (Elements::Bool(v), Value::VecBool(b)) => v.extend_from_slice(b),
+            (Elements::Bool(v), Value::Bool(x)) => v.push(*x),
+            (Elements::Str(v), Value::VecStr(b)) => v.extend_from_slice(b),
+            (Elements::Str(v), Value::Str(x)) => v.push(x.clone()),
+            _ => debug_assert!(false, "a batch the write admitted"),
+        }
+    }
+
+    /// The elements as a list value, leaving `self` empty.
+    fn take_list(&mut self) -> Value {
+        match self {
+            Elements::U64(v) => Value::VecU64(SliceArc::from_vec(std::mem::take(v))),
+            Elements::I64(v) => Value::VecI64(SliceArc::from_vec(std::mem::take(v))),
+            Elements::F64(v) => Value::VecF64(SliceArc::from_vec(std::mem::take(v))),
+            Elements::Bool(v) => Value::VecBool(SliceArc::from_vec(std::mem::take(v))),
+            Elements::Str(v) => Value::VecStr(SliceArc::from_vec(std::mem::take(v))),
+        }
+    }
 }
 
 /// The list of element type `ty` of `values`. A value that is not of
@@ -713,20 +949,17 @@ fn list_value(values: &[Value], ty: PortType) -> Value {
 
 /// What one write does to the streams.
 enum Write<'a> {
-    /// Append the batches, each `(stream, columns)` with one list per
-    /// member of the stream, in member order.
-    Append(Vec<(usize, Vec<Vec<Value>>)>),
+    /// Append the batches, each `(stream, columns)` with one batch per
+    /// member of the stream, in member order: a list of the member's
+    /// type, or one value of it, all of one length.
+    Append(Vec<(usize, Vec<Value>)>),
+    /// [`Write::Append`] of one batch to a stream of one member: the
+    /// common write, which allocates nothing.
+    AppendOne(usize, Value),
     /// Close the open segment of the carry that makes this stream.
     Close(usize),
     /// End these input streams.
     End(&'a [usize]),
-}
-
-/// What a write left to put.
-#[derive(Default)]
-struct Touched {
-    streams: Vec<bool>,
-    carries: Vec<bool>,
 }
 
 /// One slot a write puts, by what owns it.
@@ -919,14 +1152,14 @@ fn resolve(k: &(impl Kernel + ?Sized), name: &str) -> Result<Target, WriteError>
     Err(refused(name, StreamRefusal::Unknown { known }))
 }
 
-/// The lists of one batch, one per member of `def` in member order,
-/// from the host's `columns` by member name, or a refusal naming what
-/// does not fit.
+/// The batches of one write, one per member of `def` in member order,
+/// from the host's `columns` by member name, each the host's list (or
+/// one value) as it was given, or a refusal naming what does not fit.
 fn columns_for(
     name: &str,
     def: &StreamDef,
     columns: &[(&str, Value)],
-) -> Result<Vec<Vec<Value>>, WriteError> {
+) -> Result<Vec<Value>, WriteError> {
     if def.producer.is_some() {
         return Err(refused(
             name,
@@ -937,7 +1170,9 @@ fn columns_for(
             },
         ));
     }
-    let mut lists: Vec<Vec<Value>> = Vec::with_capacity(def.columns.len());
+    let mut lists: Vec<Value> = Vec::with_capacity(def.columns.len());
+    let mut lens: Option<usize> = None;
+    let mut unequal = false;
     for column in &def.columns {
         let given = columns
             .iter()
@@ -950,7 +1185,7 @@ fn columns_for(
                 },
             ));
         };
-        let Some(values) = elements_of(value, column.ty) else {
+        let Some(len) = batch_len(value, column.ty) else {
             let what = if column.member.is_empty() {
                 "its elements".to_string()
             } else {
@@ -971,7 +1206,9 @@ fn columns_for(
                 },
             ));
         };
-        lists.push(values);
+        unequal |= lens.is_some_and(|l| l != len);
+        lens = Some(len);
+        lists.push(value.clone());
     }
     for (m, _) in columns.iter() {
         if !def
@@ -990,7 +1227,7 @@ fn columns_for(
             ));
         }
     }
-    if lists.windows(2).any(|w| w[0].len() != w[1].len()) {
+    if unequal {
         return Err(refused(
             name,
             StreamRefusal::Columns {
@@ -1001,13 +1238,29 @@ fn columns_for(
     Ok(lists)
 }
 
+/// The one batch of `columns` when `def` is an input stream of one
+/// member and `columns` one list (or one value) of its type for it: the
+/// write [`columns_for`] admits, found with nothing allocated.
+fn one_batch<'a>(def: &StreamDef, columns: &'a [(&str, Value)]) -> Option<&'a Value> {
+    match (def.columns.as_slice(), columns) {
+        ([column], [(member, value)])
+            if def.producer.is_none()
+                && (member.is_empty() || *member == column.member)
+                && batch_len(value, column.ty).is_some() =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
 /// One batch of an append to a `shared` stream: the stream's cell, the
 /// stream, its lists, and whether the appending kernel declares the
 /// stream, so writes the cell directly.
 struct SharedBatch {
     cell: Arc<StreamCell>,
     stream: usize,
-    lists: Vec<Vec<Value>>,
+    lists: Vec<Value>,
     direct: bool,
 }
 
@@ -1023,28 +1276,48 @@ pub(crate) fn append(
     k: &mut (impl Kernel + ?Sized),
     batches: &[(&str, &[(&str, Value)])],
 ) -> Result<(), WriteError> {
-    // A distributed stream's instance folds the batch at once.
-    if let [(name, columns)] = batches
-        && let Target::Instance(at) = resolve(k, name)?
-    {
-        let engine = k.engine();
-        let mut state = take(k).expect("an instance is held in the state");
-        let instance = &mut state.instances[at];
-        let result = columns_for(name, &instance.cell.defs.streams[instance.stream], columns)
-            .and_then(|lists| instance.append(&lists, engine));
-        put_back(k, state);
-        return result;
-    }
-    // The common write of a writer: one stream, whose outbox it holds.
-    if let [(name, columns)] = batches
-        && let Target::Outbox(at) = resolve(k, name)?
-    {
-        let mut state = take(k).expect("an outbox is held in the state");
-        let outbox = &mut state.outboxes[at];
-        let result = columns_for(name, &outbox.cell.defs.streams[outbox.stream], columns)
-            .map(|lists| outbox.push(lists));
-        put_back(k, state);
-        return result;
+    if let [(name, columns)] = batches {
+        match resolve(k, name)? {
+            // A distributed stream's instance folds the batch at once.
+            Target::Instance(at) => {
+                let engine = k.engine();
+                let mut state = take(k).expect("an instance is held in the state");
+                let instance = &mut state.instances[at];
+                let result =
+                    columns_for(name, &instance.cell.defs.streams[instance.stream], columns)
+                        .and_then(|lists| instance.append(&lists, engine));
+                put_back(k, state);
+                return result;
+            }
+            // The common write of a writer: one stream, whose outbox it
+            // holds.
+            Target::Outbox(at) => {
+                let mut state = take(k).expect("an outbox is held in the state");
+                let outbox = &mut state.outboxes[at];
+                let result = columns_for(name, &outbox.cell.defs.streams[outbox.stream], columns)
+                    .map(|lists| outbox.push(&lists));
+                put_back(k, state);
+                return result;
+            }
+            // The common write of a host: one value of a stream of the
+            // kernel's own, or a list of them.
+            Target::Own(index) => {
+                let state = view(k).expect("resolved to an own stream");
+                if let Some(value) = one_batch(&state.defs.streams[index], columns) {
+                    if state.data.streams[index].ended {
+                        return Err(refused(name, StreamRefusal::Ended));
+                    }
+                    return write(k, Write::AppendOne(index, value.clone()));
+                }
+            }
+            // The declaring kernel's: one write of the cell.
+            Target::Cell(cell, index) => {
+                if let Some(value) = one_batch(&cell.defs.streams[index], columns) {
+                    return cell.write(Write::AppendOne(index, value.clone()));
+                }
+            }
+            Target::Writer(..) => {}
+        }
     }
     let mut own = Vec::new();
     let mut shared: Vec<SharedBatch> = Vec::new();
@@ -1122,7 +1395,7 @@ pub(crate) fn append(
         return Ok(());
     };
     if direct {
-        let batches: Vec<(usize, Vec<Vec<Value>>)> =
+        let batches: Vec<(usize, Vec<Value>)> =
             shared.into_iter().map(|b| (b.stream, b.lists)).collect();
         return cell.write(Write::Append(batches));
     }
@@ -1164,7 +1437,7 @@ pub(crate) fn append(
                 state.outboxes.len() - 1
             }
         };
-        state.outboxes[at].push(lists);
+        state.outboxes[at].push(&lists);
     }
     put_back(k, state);
     Ok(())
@@ -1286,6 +1559,7 @@ pub(crate) fn seed(k: &mut (impl Kernel + ?Sized), restart: bool) -> Result<(), 
         return Ok(());
     };
     let defs = state.defs.clone();
+    state.data.forget_constants();
     let mut seeded = Vec::new();
     for (c, def) in defs.carries.iter().enumerate() {
         if defs.carry_shared(c) {
@@ -1515,110 +1789,159 @@ fn acc_writes(def: &CarryDef, data: &CarryData) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Whether a carry's accumulator slots are put `None`: a leaf has no
+/// value, or the carry is not seeded, as `fold` answers.
+fn acc_is_none(def: &CarryDef, data: &CarryData) -> bool {
+    match &data.acc {
+        Some(acc) => {
+            acc.len() != def.acc_inputs.len() || acc.iter().any(|v| matches!(v, Value::None))
+        }
+        None => true,
+    }
+}
+
 /// The values of a carry's accumulator slots.
 fn acc_values(def: &CarryDef, data: &CarryData) -> Vec<Value> {
-    let acc = data.acc.clone().unwrap_or_default();
-    let none = acc.iter().any(|v| matches!(v, Value::None)) || acc.len() != def.acc_inputs.len();
+    let none = acc_is_none(def, data);
     (0..def.acc_inputs.len())
-        .map(|i| if none { Value::None } else { acc[i].clone() })
+        .map(|i| match &data.acc {
+            Some(acc) if !none => acc[i].clone(),
+            _ => Value::None,
+        })
         .collect()
 }
 
-/// Run one write of `data` on a copy of its state, through `pull` for
-/// the constants a carry reads, and keep it only when every carry
-/// succeeded: on a failure the data is as before. Answers what the
-/// write reached.
+/// Run one write of `data`, through `pull` for the constants a carry
+/// reads, and keep it only when every carry succeeded: on a failure the
+/// data is as before. What the write reached is left in its scratch
+/// (`Scratch::touched_streams`, `Scratch::touched_carries`).
+///
+/// The write runs on the state itself. What a failure undoes is noted
+/// in storage the scratch keeps from one write to the next: each
+/// stream's count and ended flag and each kept column's window before
+/// the write, and each carry's state, a few values, when the write first
+/// reaches it ([`save_carry`]). So a write that succeeds copies those and
+/// allocates nothing for it, and a failure puts them back.
 fn run(
     defs: &Arc<StreamDefs>,
     data: &mut Data,
     op: Write<'_>,
     pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
-) -> Result<Touched, WriteError> {
-    // What a failing write restores: a write only appends to the kept
-    // columns, so each column's length, each stream's count and ended
-    // flag, and the carries' states, which are a few values each.
-    let saved_streams: Vec<(u64, bool, Vec<usize>)> = data
-        .streams
-        .iter()
-        .map(|d| (d.count, d.ended, d.kept.iter().map(Vec::len).collect()))
-        .collect();
-    let saved_carries = data.carries.clone();
+) -> Result<(), WriteError> {
+    {
+        let Data {
+            streams,
+            carries,
+            scratch,
+            ..
+        } = &mut *data;
+        scratch.saved_streams.clear();
+        scratch
+            .saved_streams
+            .extend(streams.iter().map(|d| (d.count, d.ended)));
+        for d in streams.iter_mut() {
+            d.kept.iter_mut().for_each(KeptColumn::begin);
+        }
+        scratch
+            .saved_carries
+            .resize_with(carries.len(), CarryData::default);
+        scratch.saved_mask.clear();
+        scratch.saved_mask.resize(carries.len(), false);
+    }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apply(defs, data, pull, engine, op)
     }));
-    let restore = |data: &mut Data| {
-        for (d, (count, ended, lens)) in data.streams.iter_mut().zip(&saved_streams) {
-            d.count = *count;
-            d.ended = *ended;
-            for (column, &len) in d.kept.iter_mut().zip(lens) {
-                column.truncate(len);
-            }
-        }
-    };
-    let touched = match outcome {
-        Ok(Ok(touched)) => touched,
-        Ok(Err(e)) => {
-            restore(data);
-            data.carries = saved_carries;
-            return Err(e);
-        }
+    let failure = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
         Err(payload) => {
-            restore(data);
-            data.carries = saved_carries;
             let name = defs
                 .streams
                 .first()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            return Err(refused(
+            Some(refused(
                 &name,
                 StreamRefusal::Advance {
                     reason: crate::kernel::panic_message(&payload),
                 },
-            ));
+            ))
         }
     };
+    if let Some(e) = failure {
+        let Data {
+            streams,
+            carries,
+            scratch,
+            ..
+        } = &mut *data;
+        for (d, &(count, ended)) in streams.iter_mut().zip(&scratch.saved_streams) {
+            d.count = count;
+            d.ended = ended;
+            d.kept.iter_mut().for_each(KeptColumn::restore);
+        }
+        for (c, saved) in scratch.saved_mask.iter().enumerate() {
+            if *saved {
+                carries[c].restore_from(&mut scratch.saved_carries[c]);
+            }
+        }
+        return Err(e);
+    }
     // Trim each stream to what it keeps, once a column holds twice that,
     // so a trim moves each element once.
     for (def, d) in defs.streams.iter().zip(data.streams.iter_mut()) {
         for column in &mut d.kept {
-            if column.len() >= 2 * def.keep + 8 {
-                column.drain(..column.len() - def.keep);
-            }
+            column.trim(def.keep);
         }
     }
-    Ok(touched)
+    Ok(())
 }
 
-/// The slots a write reached and the value each is put, by what owns
-/// it.
-fn owned_writes(defs: &StreamDefs, data: &Data, touched: &Touched) -> Vec<(Owned, Value)> {
-    let mut writes = Vec::new();
+/// The slots the last write reached and the value each is put, by what
+/// owns it, into the scratch's `writes`. A kept list is a view of the
+/// stream's buffer: nothing is copied.
+fn owned_writes(defs: &StreamDefs, data: &mut Data) {
+    let Data {
+        streams,
+        carries,
+        scratch,
+        ..
+    } = data;
+    scratch.writes.clear();
     for (s, def) in defs.streams.iter().enumerate() {
-        if !touched.streams[s] {
+        if !scratch.touched_streams[s] {
             continue;
         }
-        let d = &data.streams[s];
-        for (col, (column, values)) in def.columns.iter().zip(&d.kept).enumerate() {
-            let lo = values.len().saturating_sub(def.keep);
-            writes.push((Owned::Kept(s, col), list_value(&values[lo..], column.ty)));
+        let d = &streams[s];
+        for (col, column) in d.kept.iter().enumerate() {
+            let len = column.len();
+            let lo = len.saturating_sub(def.keep);
+            scratch
+                .writes
+                .push((Owned::Kept(s, col), column.view(lo, len)));
         }
-        writes.push((Owned::Count(s), Value::U64(d.count)));
-        writes.push((Owned::Ended(s), Value::Bool(d.ended)));
+        scratch.writes.push((Owned::Count(s), Value::U64(d.count)));
+        scratch.writes.push((Owned::Ended(s), Value::Bool(d.ended)));
     }
     for (c, def) in defs.carries.iter().enumerate() {
-        if touched.carries[c] {
-            for (j, v) in acc_values(def, &data.carries[c]).into_iter().enumerate() {
-                writes.push((Owned::Acc(c, j), v));
-            }
+        if !scratch.touched_carries[c] {
+            continue;
+        }
+        let data = &carries[c];
+        let none = acc_is_none(def, data);
+        for j in 0..def.acc_inputs.len() {
+            let v = match &data.acc {
+                Some(acc) if !none => acc[j].clone(),
+                _ => Value::None,
+            };
+            scratch.writes.push((Owned::Acc(c, j), v));
         }
     }
-    writes
 }
 
-/// Run one write over a copy of `k`'s own state, and commit and put it
-/// only when every carry succeeded.
+/// Run one write over `k`'s own state, and commit and put it only when
+/// every carry succeeded.
 fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError> {
     let Some(mut state) = take(k) else {
         return Err(refused("", StreamRefusal::Unknown { known: Vec::new() }));
@@ -1641,97 +1964,109 @@ fn write(k: &mut (impl Kernel + ?Sized), op: Write<'_>) -> Result<(), WriteError
         &mut |name| pull_named(k, name),
         engine,
     );
-    let touched = match outcome {
-        Ok(touched) => touched,
-        Err(e) => {
-            put_back(k, state);
-            return Err(e);
-        }
-    };
-    let slots = state.slots.clone().expect("resolved above");
-    let writes: Vec<(usize, Value)> = owned_writes(&defs, &state.data, &touched)
-        .into_iter()
-        .map(|(owned, v)| {
-            let at = match owned {
-                Owned::Kept(s, col) => slots.kept[s][col],
-                Owned::Count(s) => slots.count[s],
-                Owned::Ended(s) => slots.ended[s],
-                Owned::Acc(c, j) => slots.acc[c][j],
-            };
-            (at, v)
-        })
-        .collect();
-    put_back(k, state);
-    for (at, value) in writes {
-        crate::kernel::KernelInternals::set_input_at(k, SEAL, at, value)?;
+    if let Err(e) = outcome {
+        put_back(k, state);
+        return Err(e);
     }
-    Ok(())
+    owned_writes(&defs, &mut state.data);
+    let mut writes = std::mem::take(&mut state.data.scratch.writes);
+    let slots = state.slots.clone().expect("resolved above");
+    put_back(k, state);
+    let mut result = Ok(());
+    for (owned, value) in writes.drain(..) {
+        result = crate::kernel::KernelInternals::set_input_at(k, SEAL, slots.at(owned), value);
+        if result.is_err() {
+            break;
+        }
+    }
+    // The buffer goes back for the next write, keeping its storage.
+    writes.clear();
+    if let Some(mut state) = take(k) {
+        state.data.scratch.writes = writes;
+        put_back(k, state);
+    }
+    result
 }
 
 /// The write's effect on `data`: the new elements, every carry over
-/// them in the cascade's order, the closes and the ends.
+/// them in the cascade's order, the closes and the ends. What it reached
+/// is marked in the scratch.
 fn apply(
     defs: &Arc<StreamDefs>,
     data: &mut Data,
     pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
     op: Write<'_>,
-) -> Result<Touched, WriteError> {
-    let mut touched = Touched {
-        streams: vec![false; defs.streams.len()],
-        carries: vec![false; defs.carries.len()],
-    };
+) -> Result<(), WriteError> {
+    {
+        let t = &mut data.scratch;
+        t.touched_streams.clear();
+        t.touched_streams.resize(defs.streams.len(), false);
+        t.touched_carries.clear();
+        t.touched_carries.resize(defs.carries.len(), false);
+    }
     match op {
         Write::Append(batches) => {
             for (s, lists) in batches {
                 let d = &mut data.streams[s];
-                let added = lists.first().map_or(0, |l| l.len()) as u64;
-                for (column, values) in d.kept.iter_mut().zip(lists) {
-                    column.extend(values);
+                let added = lists.first().map_or(0, len_of) as u64;
+                for (column, batch) in d.kept.iter_mut().zip(&lists) {
+                    column.extend(batch);
                 }
                 d.count += added;
-                touched.streams[s] = true;
+                data.scratch.touched_streams[s] = true;
             }
+        }
+        Write::AppendOne(s, batch) => {
+            let d = &mut data.streams[s];
+            d.kept[0].extend(&batch);
+            d.count += len_of(&batch) as u64;
+            data.scratch.touched_streams[s] = true;
         }
         Write::Close(s) => {
             let c = defs.streams[s].producer.expect("a product stream");
+            save_carry(data, c);
             close_open(data, c, s);
-            touched.streams[s] = true;
-            touched.carries[c] = true;
+            data.scratch.touched_streams[s] = true;
+            data.scratch.touched_carries[c] = true;
         }
         Write::End(indices) => {
             for &s in indices {
                 data.streams[s].ended = true;
-                touched.streams[s] = true;
+                data.scratch.touched_streams[s] = true;
             }
         }
     }
     // Every carry, in the cascade's order: a carry over a product stream
     // comes after the carry that fills it.
     for (c, def) in defs.carries.iter().enumerate() {
-        let sources: Vec<usize> = {
-            let mut s: Vec<usize> = def.sources.iter().map(|&(s, _)| s).collect();
-            s.dedup();
-            s
+        let Some(&(first_source, _)) = def.sources.first() else {
+            continue;
         };
-        if !sources.iter().any(|&s| touched.streams[s]) {
+        if !def
+            .sources
+            .iter()
+            .any(|&(s, _)| data.scratch.touched_streams[s])
+        {
             continue;
         }
-        touched.carries[c] = true;
+        data.scratch.touched_carries[c] = true;
         // A distributed stream's carries combine accumulators, never its
         // elements (`StreamCell::run_distributed`); its end ends it alone.
-        if defs.streams[sources[0]].distributed {
+        if defs.streams[first_source].distributed {
             continue;
         }
-        let available = sources
+        save_carry(data, c);
+        let available = def
+            .sources
             .iter()
-            .map(|&s| data.streams[s].count)
+            .map(|&(s, _)| data.streams[s].count)
             .min()
             .unwrap_or(0);
         let from = data.carries[c].folded;
         if available > from {
             // Every tuple from `from` must still be kept.
-            for &s in &sources {
+            for &(s, _) in &def.sources {
                 if data.streams[s].first_kept() > from {
                     return Err(refused(
                         &defs.streams[s].name,
@@ -1741,20 +2076,25 @@ fn apply(
                     ));
                 }
             }
-            let cascade: Vec<Value> = def.cascade_outputs.iter().map(|o| pull(o)).collect();
+            let cascade = match data.runs[c].cascade.take() {
+                Some(cascade) => cascade,
+                None => def.cascade_outputs.iter().map(|o| pull(o)).collect(),
+            };
             if data.carries[c].acc.is_none() {
                 let init: Vec<Value> = def.init_outputs.iter().map(|o| pull(o)).collect();
                 data.carries[c].acc = Some(init.clone());
                 data.carries[c].start = init;
             }
-            advance(data, defs, c, from, available, &cascade, pull, engine)?;
+            let advanced = advance(data, defs, c, from, available, &cascade, pull, engine);
+            data.runs[c].cascade = Some(cascade);
+            advanced?;
             if let CarryForm::Segmented { product, .. } = def.form {
-                touched.streams[product] = true;
+                data.scratch.touched_streams[product] = true;
             }
         }
         // The end: once every source has ended, a segmented carry
         // flushes its open segment, and its product stream ends.
-        let ended = sources.iter().all(|&s| data.streams[s].ended);
+        let ended = def.sources.iter().all(|&(s, _)| data.streams[s].ended);
         if ended && !data.carries[c].flushed {
             data.carries[c].flushed = true;
             if let CarryForm::Segmented { product, .. } = def.form {
@@ -1762,85 +2102,160 @@ fn apply(
                     close_open(data, c, product);
                 }
                 data.streams[product].ended = true;
-                touched.streams[product] = true;
+                data.scratch.touched_streams[product] = true;
             }
         }
     }
-    Ok(touched)
+    Ok(())
+}
+
+/// Save carry `c`'s state for a failure of the write to put back, once
+/// per write ([`run`]).
+#[inline]
+fn save_carry(data: &mut Data, c: usize) {
+    let scratch = &mut data.scratch;
+    if !scratch.saved_mask[c] {
+        scratch.saved_mask[c] = true;
+        scratch.saved_carries[c].save_from(&data.carries[c]);
+    }
 }
 
 /// Append the open segment's accumulator to the product stream `s` and
 /// start the next segment at the starting accumulator.
 fn close_open(data: &mut Data, c: usize, s: usize) {
     let carry = &mut data.carries[c];
-    let acc = carry.acc.clone().unwrap_or_default();
+    let acc = carry.acc.as_deref().unwrap_or(&[]);
     let none = acc.iter().any(|v| matches!(v, Value::None));
     let product = &mut data.streams[s];
     for (i, column) in product.kept.iter_mut().enumerate() {
         column.push(if none {
-            Value::None
+            &Value::None
         } else {
-            acc.get(i).cloned().unwrap_or(Value::None)
+            acc.get(i).unwrap_or(&Value::None)
         });
     }
     product.count += 1;
-    carry.acc = Some(carry.start.clone());
+    match &mut carry.acc {
+        Some(acc) => acc.clone_from(&carry.start),
+        None => carry.acc = Some(carry.start.clone()),
+    }
     carry.n = 0;
     carry.first = None;
 }
 
-/// The lists of the fold's reads, for the source tuples `positions`.
-fn read_lists(
-    data: &Data,
+/// Which of a carry's folds a run of its tuples goes through.
+#[derive(Clone, Copy)]
+enum Step {
+    /// The fold's step.
+    Fold = 0,
+    /// A sliding carry's inverse step (`unstep:`).
+    Unstep = 1,
+}
+
+/// The fold program `step` names of carry `def`.
+fn step_program(def: &CarryDef, step: Step) -> &FoldProgram {
+    match (step, &def.form) {
+        (
+            Step::Unstep,
+            CarryForm::Sliding {
+                unstep: Some(unstep),
+                ..
+            },
+        ) => unstep,
+        _ => &def.fold,
+    }
+}
+
+/// Per element of `fold`'s tuple, the index of the read it is, when its
+/// comprehension is one clause or a strict zip of clauses, each reading
+/// one list by its name, bare or as a placeholder (`for x in xs`, `for (r, t) in (rates, times)`,
+/// a record stream's members zipped): the tuples are then those of
+/// [`IndexedTuples::of_lists`] over the reads in that order. `None` for
+/// any other comprehension.
+fn plain_clauses(fold: &FoldProgram) -> Option<Vec<usize>> {
+    use crate::iteration::comprehension::ast::Comprehension;
+    use crate::iteration::comprehension::source::Source;
+    use crate::iteration::comprehension::strategy::ZipMode;
+    let read = |c: &Comprehension| -> Option<usize> {
+        let Comprehension::Clause { source, .. } = c else {
+            return None;
+        };
+        let name = match source {
+            Source::WorkloadParamList { name, .. } => name.trim(),
+            // The name alone, or the placeholder of it (`{xs}`).
+            Source::Generator { expr, .. } => {
+                let e = expr.trim();
+                e.strip_prefix('{')
+                    .and_then(|r| r.strip_suffix('}'))
+                    .map_or(e, str::trim)
+            }
+            _ => return None,
+        };
+        fold.reads.iter().position(|(n, _)| n == name)
+    };
+    match fold.comprehension.tree() {
+        clause @ Comprehension::Clause { .. } => Some(vec![read(clause)?]),
+        Comprehension::Zip {
+            children,
+            mode: ZipMode::Strict | ZipMode::Truncate,
+        } => children.iter().map(read).collect(),
+        _ => None,
+    }
+}
+
+/// The tuples of carry `c`'s fold `step` over its source positions
+/// `positions`: made from views of the kept columns, with no element
+/// copied, when its comprehension reads the lists plainly
+/// ([`plain_clauses`]); otherwise its comprehension evaluated over those
+/// views.
+fn carry_tuples(
+    data: &mut Data,
     defs: &StreamDefs,
     c: usize,
+    step: Step,
     positions: std::ops::Range<u64>,
-) -> Vec<Value> {
+) -> IndexedTuples {
     let def = &defs.carries[c];
-    def.sources
-        .iter()
-        .map(|&(s, col)| {
-            let d = &data.streams[s];
-            let first = d.first_kept();
-            let column = &d.kept[col];
-            let lo = (positions.start - first) as usize;
-            let hi = (positions.end - first) as usize;
-            list_value(&column[lo..hi], defs.streams[s].columns[col].ty)
-        })
-        .collect()
+    let fold = step_program(def, step);
+    let Data { streams, runs, .. } = data;
+    let view = |&(s, col): &(usize, usize)| {
+        let d: &StreamData = &streams[s];
+        let first = d.first_kept();
+        d.kept[col].view(
+            (positions.start - first) as usize,
+            (positions.end - first) as usize,
+        )
+    };
+    let clauses = runs[c].clauses[step as usize].get_or_insert_with(|| plain_clauses(fold));
+    match clauses {
+        Some(order) if order.len() == 1 => IndexedTuples::of_list(view(&def.sources[order[0]])),
+        Some(order) => {
+            IndexedTuples::of_lists(order.iter().map(|&i| view(&def.sources[i])).collect())
+        }
+        None => fold.tuples_of(&def.sources.iter().map(view).collect::<Vec<_>>()),
+    }
 }
 
-/// Fold the source tuples `positions` into the accumulator `acc`.
-fn fold_into(
-    fold: &FoldProgram,
-    acc: &mut Vec<Value>,
-    reads: Vec<Value>,
-    cascade: &[Value],
-    engine: crate::Engine,
-    bodies: &mut BodyKernels,
-) {
-    let mut inputs: Vec<Value> = acc.clone();
-    inputs.extend(reads);
-    inputs.extend(cascade.iter().cloned());
-    let mut out = vec![Value::None; acc.len()];
-    fold.fold_from(&inputs, engine, bodies, &mut out);
-    *acc = out;
-}
-
-/// Fold the source tuples `from .. to` of carry `c` into its
-/// accumulator.
+/// Fold the source tuples `range` of carry `c` into its accumulator,
+/// through its fold `step`, in the body kernels the carry holds open.
+#[allow(clippy::too_many_arguments)]
 fn fold_run(
     data: &mut Data,
     defs: &StreamDefs,
     c: usize,
-    fold: &FoldProgram,
+    step: Step,
     range: std::ops::Range<u64>,
     cascade: &[Value],
     engine: crate::Engine,
 ) {
-    let reads = read_lists(data, defs, c, range);
+    let tuples = carry_tuples(data, defs, c, step, range);
+    let fold = step_program(&defs.carries[c], step);
     let mut acc = data.carries[c].acc.take().unwrap_or_default();
-    fold_into(fold, &mut acc, reads, cascade, engine, &mut data.bodies);
+    let session = match step {
+        Step::Fold => &mut data.runs[c].fold,
+        Step::Unstep => &mut data.runs[c].unstep,
+    };
+    fold.fold_carried(&tuples, cascade, engine, session, &mut acc);
     data.carries[c].acc = Some(acc);
 }
 
@@ -1858,149 +2273,232 @@ fn advance(
 ) -> Result<(), WriteError> {
     let def = &defs.carries[c];
     match &def.form {
-        CarryForm::Growing => fold_run(data, defs, c, &def.fold, from..to, cascade, engine),
+        CarryForm::Growing => fold_run(data, defs, c, Step::Fold, from..to, cascade, engine),
         CarryForm::Sliding { n, unstep } => {
             let n = *n as u64;
             match unstep {
                 None => {
                     // Re-fold the last `n` from the start: exact.
                     let lo = to.saturating_sub(n);
-                    data.carries[c].acc = Some(data.carries[c].start.clone());
-                    fold_run(data, defs, c, &def.fold, lo..to, cascade, engine);
+                    restart(&mut data.carries[c]);
+                    fold_run(data, defs, c, Step::Fold, lo..to, cascade, engine);
                 }
-                Some(unstep) => {
+                Some(_) => {
                     for i in from..to {
-                        fold_run(data, defs, c, &def.fold, i..i + 1, cascade, engine);
+                        fold_run(data, defs, c, Step::Fold, i..i + 1, cascade, engine);
                         if i >= n {
-                            fold_run(data, defs, c, unstep, i - n..i - n + 1, cascade, engine);
+                            fold_run(
+                                data,
+                                defs,
+                                c,
+                                Step::Unstep,
+                                i - n..i - n + 1,
+                                cascade,
+                                engine,
+                            );
                         }
                         if (i + 1) % n == 0 {
                             // Re-anchor: the last `n`, folded from the start.
                             let lo = (i + 1).saturating_sub(n);
-                            data.carries[c].acc = Some(data.carries[c].start.clone());
-                            fold_run(data, defs, c, &def.fold, lo..i + 1, cascade, engine);
+                            restart(&mut data.carries[c]);
+                            fold_run(data, defs, c, Step::Fold, lo..i + 1, cascade, engine);
                         }
                     }
                 }
             }
         }
         CarryForm::Segmented { product, split } => {
-            let product = *product;
-            let consts: Vec<Value> = match split {
-                Split::Program(p) => p.consts.iter().map(|o| pull(o)).collect(),
+            let consts = match split {
+                Split::Program(p) => match data.runs[c].split_consts.take() {
+                    Some(consts) => consts,
+                    None => p.consts.iter().map(|o| pull(o)).collect(),
+                },
                 Split::Constant(_) => Vec::new(),
             };
-            let mut run_from = from;
-            for i in from..to {
-                let closes = match split {
-                    Split::Constant(b) => *b && data.carries[c].prev.is_some(),
-                    Split::Program(p) => match &data.carries[c].prev {
-                        None => false,
-                        Some(_) => evaluate_split(p, data, defs, c, i, engine, &consts)?,
-                    },
-                };
-                if closes {
-                    // Fold the run before the boundary, then close.
-                    if i > run_from {
-                        fold_run(data, defs, c, &def.fold, run_from..i, cascade, engine);
-                    }
-                    run_from = i;
-                    close_open(data, c, product);
-                }
-                let tuple = tuple_of(data, defs, c, i);
-                let carry = &mut data.carries[c];
-                if carry.first.is_none() {
-                    carry.first = Some(tuple.clone());
-                }
-                carry.n += 1;
-                carry.prev = Some(tuple);
-                // A split that reads the accumulator sees it after each
-                // element, so the run is folded one element at a time.
-                if matches!(split, Split::Program(p) if p.acc.is_some()) {
-                    fold_run(data, defs, c, &def.fold, i..i + 1, cascade, engine);
-                    run_from = i + 1;
-                }
+            let segmented = advance_segments(
+                data, defs, c, *product, split, from, to, cascade, &consts, engine,
+            );
+            if matches!(split, Split::Program(_)) {
+                data.runs[c].split_consts = Some(consts);
             }
-            if to > run_from {
-                fold_run(data, defs, c, &def.fold, run_from..to, cascade, engine);
-            }
+            segmented?;
         }
     }
     data.carries[c].folded = to;
     Ok(())
 }
 
-/// The carry's source tuple at `position`, per source column.
-fn tuple_of(data: &Data, defs: &StreamDefs, c: usize, position: u64) -> Vec<Value> {
-    defs.carries[c]
-        .sources
-        .iter()
-        .map(|&(s, col)| {
-            let d = &data.streams[s];
-            d.kept[col][(position - d.first_kept()) as usize].clone()
-        })
-        .collect()
+/// Set a carry's accumulator to its start, in the storage it has.
+fn restart(carry: &mut CarryData) {
+    match &mut carry.acc {
+        Some(acc) => acc.clone_from(&carry.start),
+        None => carry.acc = Some(carry.start.clone()),
+    }
 }
 
-/// Whether the split answers `true` for the element at `position`.
+/// Advance the segmented carry `c`, whose products go to stream
+/// `product`, over its source tuples `from .. to`: per element, the
+/// split decides whether the element opens the next segment, and each
+/// run of elements between two splits is folded at once.
+#[allow(clippy::too_many_arguments)]
+fn advance_segments(
+    data: &mut Data,
+    defs: &StreamDefs,
+    c: usize,
+    product: usize,
+    split: &Split,
+    from: u64,
+    to: u64,
+    cascade: &[Value],
+    consts: &[Value],
+    engine: crate::Engine,
+) -> Result<(), WriteError> {
+    let reads_acc = matches!(split, Split::Program(p) if p.acc.is_some());
+    let mut run_from = from;
+    for i in from..to {
+        fill_tuple(data, defs, c, i);
+        let closes = data.carries[c].prev.is_some()
+            && match split {
+                Split::Constant(b) => *b,
+                Split::Program(p) => evaluate_split(p, data, c, i, engine, consts)?,
+            };
+        if closes {
+            // Fold the run before the boundary, then close.
+            if i > run_from {
+                fold_run(data, defs, c, Step::Fold, run_from..i, cascade, engine);
+            }
+            run_from = i;
+            close_open(data, c, product);
+        }
+        let Data { carries, runs, .. } = &mut *data;
+        let carry = &mut carries[c];
+        let tuple = &runs[c].tuple;
+        if carry.first.is_none() {
+            carry.first = Some(tuple.clone());
+        }
+        carry.n += 1;
+        match &mut carry.prev {
+            Some(prev) => prev.clone_from(tuple),
+            None => carry.prev = Some(tuple.clone()),
+        }
+        // A split that reads the accumulator sees it after each
+        // element, so the run is folded one element at a time.
+        if reads_acc {
+            fold_run(data, defs, c, Step::Fold, i..i + 1, cascade, engine);
+            run_from = i + 1;
+        }
+    }
+    if to > run_from {
+        fold_run(data, defs, c, Step::Fold, run_from..to, cascade, engine);
+    }
+    Ok(())
+}
+
+/// The carry's source tuple at `position`, per source column, into its
+/// run's `tuple`.
+fn fill_tuple(data: &mut Data, defs: &StreamDefs, c: usize, position: u64) {
+    let Data { streams, runs, .. } = data;
+    let tuple = &mut runs[c].tuple;
+    tuple.clear();
+    for &(s, col) in &defs.carries[c].sources {
+        let d = &streams[s];
+        tuple.push(d.kept[col].at((position - d.first_kept()) as usize));
+    }
+}
+
+impl SplitRun {
+    /// The split's kernel on `engine`, the engine's own program or the
+    /// interpreter's where the engine refuses it, and its ports.
+    fn new(p: &SplitProgram, engine: crate::Engine) -> Self {
+        let program = p
+            .body
+            .program_on(engine)
+            .unwrap_or_else(|_| p.interpreted.clone());
+        let kernel = program.clone().create_uninitialized();
+        let input = |name: &String| kernel.input_index(SEAL, name);
+        let inputs = |names: &[String]| names.iter().map(input).collect::<Vec<_>>();
+        let cur = inputs(&p.cur);
+        let prev = p.prev.as_deref().map(inputs);
+        let first = p.first.as_deref().map(inputs);
+        let acc = p.acc.as_deref().map(inputs);
+        let n = p.n.as_ref().and_then(input);
+        let pos = p.pos.as_ref().and_then(input);
+        let consts = inputs(&p.consts);
+        let output = kernel.output_index(SEAL, &p.output);
+        let initializes = !kernel.const_inits().is_empty();
+        SplitRun {
+            kernel,
+            cur,
+            prev,
+            first,
+            acc,
+            n,
+            pos,
+            consts,
+            output,
+            initializes,
+        }
+    }
+}
+
+/// Whether the split answers `true` for the element at `position`, whose
+/// tuple is the carry's run's `tuple` ([`fill_tuple`]).
 fn evaluate_split(
     p: &SplitProgram,
     data: &mut Data,
-    defs: &StreamDefs,
     c: usize,
     position: u64,
     engine: crate::Engine,
     consts: &[Value],
 ) -> Result<bool, WriteError> {
-    let cur = tuple_of(data, defs, c, position);
-    let carry = data.carries[c].clone();
-    let program = p
-        .body
-        .program_on(engine)
-        .unwrap_or_else(|_| p.interpreted.clone());
-    let answer = data.bodies.with_indexed(&program, engine, |kernel, _| {
-        let set = |kernel: &mut dyn Kernel, name: &str, v: Value| {
-            if let Some(i) = crate::kernel::KernelInternals::input_index(kernel, SEAL, name) {
-                crate::kernel::KernelInternals::set_input_at(kernel, SEAL, i, v)
-                    .unwrap_or_else(|e| panic!("{}: input `{name}`: {e}", p.label));
-            }
-        };
-        for (name, v) in p.cur.iter().zip(&cur) {
-            set(kernel, name, v.clone());
+    let Data { carries, runs, .. } = data;
+    let carry = &carries[c];
+    let run = &mut runs[c];
+    let split = run.split.get_or_insert_with(|| SplitRun::new(p, engine));
+    let cur = &run.tuple;
+    let kernel = &mut *split.kernel;
+    let mut set = |index: Option<usize>, name: &str, v: Value| {
+        if let Some(i) = index {
+            kernel
+                .set_input_at(SEAL, i, v)
+                .unwrap_or_else(|e| panic!("{}: input `{name}`: {e}", p.label));
         }
-        if let (Some(names), Some(prev)) = (&p.prev, &carry.prev) {
-            for (name, v) in names.iter().zip(prev) {
-                set(kernel, name, v.clone());
-            }
+    };
+    for ((index, name), v) in split.cur.iter().zip(&p.cur).zip(cur) {
+        set(*index, name, v.clone());
+    }
+    if let (Some(indices), Some(names), Some(prev)) = (&split.prev, &p.prev, &carry.prev) {
+        for ((index, name), v) in indices.iter().zip(names).zip(prev) {
+            set(*index, name, v.clone());
         }
-        if let Some(names) = &p.first {
-            let first = carry.first.clone().unwrap_or_else(|| cur.clone());
-            for (name, v) in names.iter().zip(first) {
-                set(kernel, name, v);
-            }
+    }
+    if let (Some(indices), Some(names)) = (&split.first, &p.first) {
+        let first = carry.first.as_deref().unwrap_or(cur);
+        for ((index, name), v) in indices.iter().zip(names).zip(first) {
+            set(*index, name, v.clone());
         }
-        if let (Some(names), Some(acc)) = (&p.acc, &carry.acc) {
-            for (name, v) in names.iter().zip(acc) {
-                set(kernel, name, v.clone());
-            }
+    }
+    if let (Some(indices), Some(names), Some(acc)) = (&split.acc, &p.acc, &carry.acc) {
+        for ((index, name), v) in indices.iter().zip(names).zip(acc) {
+            set(*index, name, v.clone());
         }
-        if let Some(n) = &p.n {
-            set(kernel, n, Value::U64(carry.n));
-        }
-        if let Some(pos) = &p.pos {
-            set(kernel, pos, Value::U64(position));
-        }
-        for (name, v) in p.consts.iter().zip(consts) {
-            set(kernel, name, v.clone());
-        }
-        if !kernel.const_inits().is_empty() {
-            kernel.init().unwrap_or_else(|e| panic!("{}: {e}", p.label));
-        }
-        match crate::kernel::KernelInternals::output_index(kernel, SEAL, &p.output) {
-            Some(i) => crate::kernel::KernelInternals::pull_at(kernel, SEAL, i),
-            None => Value::None,
-        }
-    });
+    }
+    if let Some(n) = &p.n {
+        set(split.n, n, Value::U64(carry.n));
+    }
+    if let Some(pos) = &p.pos {
+        set(split.pos, pos, Value::U64(position));
+    }
+    for ((index, name), v) in split.consts.iter().zip(&p.consts).zip(consts) {
+        set(*index, name, v.clone());
+    }
+    if split.initializes {
+        kernel.init().unwrap_or_else(|e| panic!("{}: {e}", p.label));
+    }
+    let answer = match split.output {
+        Some(i) => kernel.pull_at(SEAL, i),
+        None => Value::None,
+    };
     Ok(matches!(answer, Value::Bool(true)))
 }
 
@@ -2134,7 +2632,7 @@ struct Contribution {
 /// What a contribution holds.
 enum Body {
     /// A writer's appends, one list per member.
-    Elements(Vec<Vec<Value>>),
+    Elements(Vec<Value>),
     /// An instance's accumulation of a distributed stream since its last
     /// publish: how many elements, and per carry over the stream, in
     /// cascade order, its accumulator.
@@ -2292,13 +2790,24 @@ impl StreamCell {
 
     /// Publish `writes` to the member cells, each a put whatever it
     /// holds.
-    fn publish_members(&self, writes: Vec<(Owned, Value)>) -> Result<(), WriteError> {
-        for (owned, value) in writes {
+    fn publish_members(&self, writes: &mut Vec<(Owned, Value)>) -> Result<(), WriteError> {
+        for (owned, value) in writes.drain(..) {
             if let Some(cell) = self.member(owned) {
                 cell.publish(&self.defs.streams[0].name, value)?;
             }
         }
         Ok(())
+    }
+
+    /// Publish what the last write of `data` reached ([`owned_writes`]),
+    /// through the scratch's buffer, which keeps its storage.
+    fn publish_written(&self, data: &mut Data) -> Result<(), WriteError> {
+        owned_writes(&self.defs, data);
+        let mut writes = std::mem::take(&mut data.scratch.writes);
+        let published = self.publish_members(&mut writes);
+        writes.clear();
+        data.scratch.writes = writes;
+        published
     }
 
     /// Run `op` on the cell's state under `inner`, the lock held, and
@@ -2311,8 +2820,8 @@ impl StreamCell {
                 .and_then(|c| c.get(name).cloned())
                 .unwrap_or(Value::None)
         };
-        let touched = run(&self.defs, data, op, &mut pull, self.engine)?;
-        self.publish_members(owned_writes(&self.defs, data, &touched))
+        run(&self.defs, data, op, &mut pull, self.engine)?;
+        self.publish_written(data)
     }
 
     /// Apply every contribution in the inbox, in publish order, each one
@@ -2367,21 +2876,28 @@ impl StreamCell {
     fn write(&self, op: Write<'_>) -> Result<(), WriteError> {
         let mut inner = self.lock();
         let _ = self.apply_locked(&mut inner);
-        let written: Vec<usize> = match &op {
-            Write::Append(batches) => batches.iter().map(|(s, _)| *s).collect(),
-            Write::Close(s) => vec![*s],
-            Write::End(indices) => indices.to_vec(),
+        let ended = |s: &usize| inner.data.streams[*s].ended;
+        let refused_at = match &op {
+            Write::Append(batches) => batches.iter().map(|(s, _)| s).find(|s| ended(s)),
+            Write::AppendOne(s, _) | Write::Close(s) => Some(s).filter(|s| ended(s)),
+            Write::End(indices) => indices.iter().find(|s| ended(s)),
         };
-        if let Some(&s) = written.iter().find(|&&s| inner.data.streams[s].ended) {
+        if let Some(&s) = refused_at {
             return Err(refused(&self.defs.streams[s].name, StreamRefusal::Ended));
         }
         // The declaring kernel's append to a distributed stream: its
         // elements lifted and combined, as any instance's are.
-        if let Write::Append(batches) = &op
-            && let [(s, columns)] = batches.as_slice()
-            && self.defs.streams[*s].distributed
-        {
-            return self.run_distributed(&mut inner, *s, Some(columns), 0, &[]);
+        let distributed = match &op {
+            Write::Append(batches) => match batches.as_slice() {
+                [(s, columns)] => Some((*s, columns.as_slice())),
+                _ => None,
+            },
+            Write::AppendOne(s, batch) => Some((*s, std::slice::from_ref(batch))),
+            _ => None,
+        }
+        .filter(|(s, _)| self.defs.streams[*s].distributed);
+        if let Some((s, columns)) = distributed {
+            return self.run_distributed(&mut inner, s, Some(columns), 0, &[]);
         }
         self.run_locked(&mut inner, op)
     }
@@ -2395,7 +2911,7 @@ impl StreamCell {
         &self,
         inner: &mut CellInner,
         s: usize,
-        raw: Option<&[Vec<Value>]>,
+        raw: Option<&[Value]>,
         count: u64,
         accs: &[Vec<Value>],
     ) -> Result<(), WriteError> {
@@ -2413,7 +2929,7 @@ impl StreamCell {
         let engine = self.engine;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let added = match raw {
-                Some(columns) => columns.first().map_or(0, Vec::len) as u64,
+                Some(columns) => columns.first().map_or(0, len_of) as u64,
                 None => count,
             };
             for (i, &c) in carries.iter().enumerate() {
@@ -2465,15 +2981,16 @@ impl StreamCell {
                 },
             ));
         }
-        let mut touched = Touched {
-            streams: vec![false; defs.streams.len()],
-            carries: vec![false; defs.carries.len()],
-        };
-        touched.streams[s] = true;
+        let t = &mut data.scratch;
+        t.touched_streams.clear();
+        t.touched_streams.resize(defs.streams.len(), false);
+        t.touched_carries.clear();
+        t.touched_carries.resize(defs.carries.len(), false);
+        t.touched_streams[s] = true;
         for &c in &carries {
-            touched.carries[c] = true;
+            t.touched_carries[c] = true;
         }
-        self.publish_members(owned_writes(&defs, data, &touched))
+        self.publish_written(data)
     }
 
     /// Take the declaring kernel's constants, and seed each carry not yet
@@ -2511,7 +3028,8 @@ impl StreamCell {
             }
         }
         inner.consts = Some(consts);
-        self.publish_members(writes)?;
+        inner.data.forget_constants();
+        self.publish_members(&mut writes)?;
         let _ = self.apply_locked(&mut inner);
         Ok(())
     }
@@ -2559,21 +3077,25 @@ impl StreamCell {
 pub(crate) struct Outbox {
     cell: Arc<StreamCell>,
     stream: usize,
-    columns: Vec<Vec<Value>>,
+    columns: Vec<Elements>,
 }
 
 impl std::fmt::Debug for Outbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Outbox")
             .field("stream", &self.cell.defs.streams[self.stream].name)
-            .field("elements", &self.columns.first().map_or(0, Vec::len))
+            .field("elements", &self.columns.first().map_or(0, Elements::len))
             .finish()
     }
 }
 
 impl Outbox {
     fn new(cell: Arc<StreamCell>, stream: usize) -> Self {
-        let columns = vec![Vec::new(); cell.defs.streams[stream].columns.len()];
+        let columns = cell.defs.streams[stream]
+            .columns
+            .iter()
+            .map(|c| Elements::new(c.ty))
+            .collect();
         Self {
             cell,
             stream,
@@ -2582,12 +3104,13 @@ impl Outbox {
     }
 
     fn is_empty(&self) -> bool {
-        self.columns.first().is_none_or(Vec::is_empty)
+        self.columns.first().is_none_or(|c| c.len() == 0)
     }
 
-    fn push(&mut self, lists: Vec<Vec<Value>>) {
-        for (column, values) in self.columns.iter_mut().zip(lists) {
-            column.extend(values);
+    /// Append an admitted write's batches, one per member.
+    fn push(&mut self, lists: &[Value]) {
+        for (column, batch) in self.columns.iter_mut().zip(lists) {
+            column.extend(batch);
         }
     }
 
@@ -2597,8 +3120,7 @@ impl Outbox {
         if self.is_empty() {
             return Ok(false);
         }
-        let empty = vec![Vec::new(); self.columns.len()];
-        let columns = std::mem::replace(&mut self.columns, empty);
+        let columns: Vec<Value> = self.columns.iter_mut().map(Elements::take_list).collect();
         match self
             .cell
             .publish(self.stream, Body::Elements(columns), trigger)
@@ -2606,7 +3128,7 @@ impl Outbox {
             Ok(()) => Ok(true),
             Err((e, body)) => {
                 if let Body::Elements(columns) = body {
-                    self.columns = columns;
+                    self.push(&columns);
                 }
                 Err(e)
             }
@@ -2633,7 +3155,7 @@ fn lift_into(
     defs: &StreamDefs,
     c: usize,
     acc: &mut Vec<Value>,
-    columns: &[Vec<Value>],
+    columns: &[Value],
     pull: &mut dyn FnMut(&str) -> Value,
     engine: crate::Engine,
     bodies: &mut BodyKernels,
@@ -2642,10 +3164,28 @@ fn lift_into(
     let reads: Vec<Value> = def
         .sources
         .iter()
-        .map(|&(s, col)| list_value(&columns[col], defs.streams[s].columns[col].ty))
+        .map(|&(_, col)| as_list(&columns[col]))
         .collect();
     let cascade: Vec<Value> = def.cascade_outputs.iter().map(|o| pull(o)).collect();
     fold_into(&def.fold, acc, reads, &cascade, engine, bodies);
+}
+
+/// Fold the comprehension of `fold` over `reads`, its lists, into the
+/// accumulator `acc`, in a body kernel of `bodies`.
+fn fold_into(
+    fold: &FoldProgram,
+    acc: &mut Vec<Value>,
+    reads: Vec<Value>,
+    cascade: &[Value],
+    engine: crate::Engine,
+    bodies: &mut BodyKernels,
+) {
+    let mut inputs: Vec<Value> = acc.clone();
+    inputs.extend(reads);
+    inputs.extend(cascade.iter().cloned());
+    let mut out = vec![Value::None; acc.len()];
+    fold.fold_from(&inputs, engine, bodies, &mut out);
+    *acc = out;
 }
 
 /// Combine `delta`, an accumulator of carry `c`, into `acc` through the
@@ -2912,7 +3452,7 @@ impl Instance {
 
     /// Fold a batch of raw elements into the accumulation and the view,
     /// on `engine`, all or nothing.
-    fn append(&mut self, columns: &[Vec<Value>], engine: crate::Engine) -> Result<(), WriteError> {
+    fn append(&mut self, columns: &[Value], engine: crate::Engine) -> Result<(), WriteError> {
         self.ensure_consts();
         let carries = self.carries();
         let defs = self.cell.defs.clone();
@@ -2965,7 +3505,7 @@ impl Instance {
                 },
             ));
         }
-        self.count += columns.first().map_or(0, Vec::len) as u64;
+        self.count += columns.first().map_or(0, len_of) as u64;
         self.publish_view();
         Ok(())
     }

@@ -646,12 +646,44 @@ fn no_output_of_a_carry_is_none() {
     }
 }
 
+/// A kept list a reader holds stays as it was read, whatever appends
+/// follow, and a fork and its original append apart from the window
+/// they shared: the kept list is a view of the buffer the stream appends
+/// to in place, whose written elements are never written again
+/// (carried_folds.md §4.1, §14).
+#[test]
+fn a_kept_list_read_stays_as_it_was_read() {
+    let src = "input cycle: u64\nextern xs: stream(f64, keep: 4)\nlast := xs\n\
+               total := fold(for x in xs, f64_add(_, _), 0.0)\n";
+    for engine in engines() {
+        let mut k = build(src, engine);
+        k.append("xs", f64s(&[1.0, 2.0, 3.0])).unwrap();
+        let held = k.pull("last");
+        let mut fork = k.fork();
+        for i in 0..100 {
+            k.append("xs", Value::F64(f64::from(i))).unwrap();
+        }
+        fork.append("xs", f64s(&[-1.0])).unwrap();
+        assert_eq!(held, f64s(&[1.0, 2.0, 3.0]), "{engine}");
+        assert_eq!(k.pull("last"), f64s(&[96.0, 97.0, 98.0, 99.0]), "{engine}");
+        assert_eq!(k.pull("total"), Value::F64(6.0 + 4950.0), "{engine}");
+        assert_eq!(fork.pull("last"), f64s(&[1.0, 2.0, 3.0, -1.0]), "{engine}");
+        assert_eq!(fork.pull("total"), Value::F64(5.0), "{engine}");
+        assert_eq!(held, f64s(&[1.0, 2.0, 3.0]), "{engine}");
+    }
+}
+
 /// MANUAL — the cost of appends, for `perf stat -e instructions:u`
 /// over two runs that differ in `STREAM_PERF_ELEMENTS`: the difference
 /// over the difference in elements is the cost per element (or per
 /// append, with `STREAM_PERF_BATCH=1`). `STREAM_PERF_ENGINE` is
 /// `interpreter`, `closures`, `native` or `pure-native`, and
-/// `STREAM_PERF_FORM` is `welford`, `sliding` or `segments`.
+/// `STREAM_PERF_FORM` is `welford` (a growing carry), `sliding` (`last:`
+/// with `unstep:`), `segments`, `cascade` (segments of 64 and a growing
+/// carry over their products), `bare` (a stream no fold reads),
+/// `shared` (the declaring kernel's append
+/// to a `shared` stream) or `writer` (a fork's append to it and its
+/// commit, each batch one commit).
 ///
 /// ```text
 /// STREAM_PERF_ELEMENTS=1000 STREAM_PERF_BATCH=1000 STREAM_PERF_ENGINE=native \
@@ -670,21 +702,45 @@ fn measure_appends() {
         "pure-native" => Engine::PureNative(Provenance::Raw),
         _ => Engine::Native(Provenance::Raw),
     };
-    let fold = match env("STREAM_PERF_FORM", "welford").as_str() {
-        "sliding" => {
-            "fold(for x in xs, welford_step, welford_init(), last: 16, unstep: welford_unstep)"
+    let form = env("STREAM_PERF_FORM", "welford");
+    let welford = "fold(for x in xs, welford_step, welford_init())";
+    let src = match form.as_str() {
+        "sliding" => "extern xs: stream(f64, keep: 16)\n\
+                      w := fold(for x in xs, welford_step, welford_init(), last: 16, \
+                      unstep: welford_unstep)\n"
+            .to_string(),
+        "segments" => "extern xs: stream(f64, keep: 16)\n\
+                       w := fold(for x in xs, welford_step, welford_init(), split: n == 64, \
+                       keep: 4)\n"
+            .to_string(),
+        "cascade" => "extern xs: stream(f64, keep: 16)\n\
+                      w := fold(for x in xs, welford_step, welford_init(), split: n == 64, \
+                      keep: 4)\n\
+                      t := fold(for m in w.mean, f64_add(_, _), 0.0)\n"
+            .to_string(),
+        "shared" | "writer" => {
+            format!("shared xs: stream(f64, keep: 16) := []\nw := {welford}\n")
         }
-        "segments" => "fold(for x in xs, welford_step, welford_init(), split: n == 64, keep: 4)",
-        _ => "fold(for x in xs, welford_step, welford_init())",
+        "bare" => "extern xs: stream(f64, keep: 16)\nw := xs\n".to_string(),
+        _ => format!("extern xs: stream(f64, keep: 16)\nw := {welford}\n"),
     };
-    let src = format!("input cycle: u64\nextern xs: stream(f64, keep: 16)\nw := {fold}\n");
-    let mut k = build(&src, engine);
+    let src = format!("input cycle: u64\n{src}");
+    let mut owner = build(&src, engine);
+    let mut fork = (form == "writer").then(|| owner.fork());
     let mut done = 0;
     while done < elements {
         let n = batch.min(elements - done);
         let values: Vec<f64> = (done..done + n).map(|i| (i % 97) as f64 * 0.5).collect();
-        k.append("xs", f64s(&values)).unwrap();
+        match fork.as_mut() {
+            Some(f) => {
+                f.append("xs", f64s(&values)).unwrap();
+                f.commit_write_throughs().unwrap();
+            }
+            None => {
+                owner.append("xs", f64s(&values)).unwrap();
+            }
+        }
         done += n;
     }
-    let _ = k.output_names();
+    let _ = owner.output_names();
 }

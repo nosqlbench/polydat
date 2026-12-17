@@ -316,6 +316,15 @@ fn s10_from_raw_parts_tripwire() {
             "polydat-core/src/kernel/lines.rs",
             "an owned array's slice view",
         ),
+        // A stream's kept column (`kernel::stream::kept`): its store's
+        // written positions viewed as the slice a `SliceArc` borrows,
+        // keeping the store alive. No `Ref2` pair is dereferenced; a
+        // written position is never written again, so a list an extern
+        // or a reader holds stays valid and unchanged (S3).
+        (
+            "polydat-core/src/kernel/stream/kept.rs",
+            "a kept column's view of its written positions",
+        ),
     ];
     assert_tripwire(
         "S10",
