@@ -1211,7 +1211,12 @@ from that program shares the one tile program and its one set of
 bodies. Tile programs are not shared through a process-wide table keyed
 by the skeleton's bytes: two identical tiles in different programs have
 separate tile programs, and each program's bodies are compiled under
-that program's own settings.
+that program's own settings. The render node and every compiled render
+step built from it hold a count of the `Arc`, so the tile program, the
+body programs it built for each engine and their native code live
+exactly as long as the program and the kernels, forks and children
+that run it, and are released with the last of them
+(`tests/jit_code_release.rs`).
 
 **Skeletons loaded from text.** A host that holds a skeleton as text
 (`TileSpec::to_json`) rebuilds the tile program from it, and each

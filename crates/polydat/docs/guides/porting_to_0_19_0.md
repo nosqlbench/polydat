@@ -65,6 +65,7 @@ Nothing that compiled under 0.18.0 stops compiling.
 | A type mismatch from a binding's or an extern's value names the binding or the extern alone, `'ls_u'`, where it named the passthrough the compiler reads it through beside it, `'ls_u' (__port_ls_u)`; a run-time failure of such a node, and a refusal of an unlabelled one, name no `__port_` function either | a tool or a test that matched the old text | match the new text |
 | Three refusals name what the program wrote: a `shared` record whose starting value reads a coordinate names the member, ``the starting value of shared 'w.level' reads the coordinate …``, where it named the cell `'w__level'`; a refused `fold` body whose function argument was written as an expression (`map: i * 3`) shows the expression where it showed the function made of it, `` `__fold_fn_0(i: i)` ``; and a fold over a stream of records whose element is no name (`for _ as r in samples`) is refused by the clause as written, where the refusal named the member columns `_ as r__a` | a tool or a test that matched the old text | match the new text |
 | The standard library has ten modules more, `any_of`, `all_of`, `any_step`, `all_step` and the six segmenting reducers of Part 3, `welford_segments` to `ewma_segments` (`reducers.polydat`), and the library has the nodes of Part 3. A program's module of one of these names is the one its calls reach, as before; a directory's `any_of.polydat` is now recorded as hiding the standard library's (`ModuleShadow`) | a program or a directory with a module of one of these names | nothing, or rename the module |
+| A program holding a tile releases its tile program when the last kernel, fork or child that runs it is dropped, on every engine ([polytile.md](../design/polytile.md) §7.1, "Lifetime"): the tile's projection bodies, the body programs built for each engine and their native code went with it, where every compiled render step (the closure tier's, native's, pure native's, and an interpreter cone's) kept one count of the tile program for good, so every tile built on any engine but the interpreter with cones off kept its bodies and their code mapped for the life of the process. The tile superfuzzer's deep tier grew the process's mappings by about 3 a combination until `vm.max_map_count` refused an allocation, about 20,000 combinations in | a long-running host that builds and drops programs with tiles | nothing |
 
 ## Part 3: new capabilities
 
@@ -319,14 +320,6 @@ Nothing that compiled under 0.18.0 stops compiling.
   (`` `rec` is not a cursor in this scope ``), and `rec.xs[1..]` as a
   projection read inside a source expression; the member's list is read
   zipped in a fold's source, or bound to a name first (`v := rec.xs`).
-- **Building and dropping tile programs on every engine keeps
-  executable pages.** The tile superfuzzer's deep tier, building every
-  combination's tile on every engine and provenance mode on 128 threads,
-  grows the process's mappings by about 3 a combination, half of them
-  one-page executable regions, none released, until the kernel's map
-  limit (`vm.max_map_count`, 65,530) refuses an allocation, about
-  20,000 combinations in; the `for` and statement superfuzzers' deep
-  tiers ran 100,000 and 17,000 combinations without reaching it.
 - **`any_of` and `all_of` visit every tuple.** A fold has no early
   exit, so neither stops at the first tuple that decides it; each costs
   the comprehension's length, as every reducer does.

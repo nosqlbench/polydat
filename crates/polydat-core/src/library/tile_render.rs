@@ -1614,12 +1614,14 @@ fn tile_render_compiled(
     wire_types: &[PortType],
     engine: crate::Engine,
 ) -> crate::ast::CompiledSlotKit {
-    // Native code bakes this address, so it must outlive every kernel
-    // compiled from the program: one reference count of the node's own
-    // `Arc` is given up here and never taken back. Tile programs are
+    // The step's closure owns a count of the tile program, so the
+    // program, and the body programs and native code it holds for each
+    // engine, live exactly as long as the kit: native code reaches the
+    // program only through this closure, and every holder of an entry
+    // point into that code holds the kit beside it. Tile programs are
     // not shared through a process-wide table keyed by their bytes
     // (polytile.md §7.1, "Lifetime").
-    let program: &'static TileProgram = unsafe { &*std::sync::Arc::into_raw(node.program.clone()) };
+    let program = std::sync::Arc::clone(&node.program);
     // Per wire: its first slot and its type; a kind with a view is
     // viewed in place, and any other is decoded.
     let mut reads: Vec<(usize, PortType)> = Vec::with_capacity(wire_types.len());
