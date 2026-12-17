@@ -948,8 +948,10 @@ const ENRICHED_INPUTS: &str = "\n  ↳ inputs: [";
 /// nested in an expression or in a module's body, or "a `to_f64` the
 /// compiler placed". A node no label covers, one a host built from
 /// parts, is named by the outputs the program names,
-/// `'r' (hash)`, else as one the compiler placed, and a node with no
-/// output at all as "a `hash` with no declared output". Never a name
+/// `'r' (hash)`, a member's as written, `'p.min'`
+/// ([`wire_as_written`](super::wire_as_written)), else as one the
+/// compiler placed, and a node with no output at all as "a `hash` with
+/// no declared output". Never a name
 /// the compiler made up (`n__anon_0`, `__str_to_u64`'s node), of a node
 /// or of its function (`__port_x`, a passthrough: `'x'`, or "a value the
 /// compiler placed").
@@ -961,10 +963,9 @@ pub(crate) fn failure_label(
     if let Some(label) = outputs.iter().find_map(|o| labels.get(o.as_ref())) {
         return label.clone();
     }
-    let written: Vec<&str> = outputs
+    let written: Vec<String> = outputs
         .iter()
-        .map(AsRef::as_ref)
-        .filter(|n| super::is_written_name(n))
+        .filter_map(|o| super::wire_as_written(o.as_ref()))
         .collect();
     // A function the compiler names (`__port_x`, a passthrough) is no
     // function the program wrote, and is not shown.

@@ -401,8 +401,13 @@ pub fn resolve_source(source: &ForSource, producers: &[Producer]) -> Result<Comp
 /// resolves, are evaluated here ([`flatten_static_sources`]), and one
 /// that fails is the error, as the traversal would report it
 /// (`RuntimeError::SourceEval`), under the statement's head (§10.7.7).
+/// A `Strict` zip whose children's lengths are all known then, and
+/// differ, is refused too, with each child's length
+/// ([`strict_zip_mismatch`]); one of a child the build cannot count is
+/// the traversal's to check when it opens (§3.3).
 ///
 /// [`WrappingFold`]: crate::kernel::WrappingFold
+/// [`strict_zip_mismatch`]: crate::iteration::comprehension::validate::strict_zip_mismatch
 pub fn resolve_source_with(
     source: &ForSource,
     producers: &[Producer],
@@ -501,6 +506,14 @@ pub fn resolve_source_with(
     let validated =
         crate::iteration::comprehension::validate(&comprehension, ValidationMode::Permissive)
             .map_err(|e| at(&e))?;
+    // A strict zip whose children's lengths the build knows, and which
+    // differ, could only fail when it opens: it is refused here, naming
+    // each child's length (comprehension_forms.md §3.3).
+    if let Some(e) =
+        crate::iteration::comprehension::validate::strict_zip_mismatch(validated.tree())
+    {
+        return Err(at(&e));
+    }
     let warnings: Vec<ValidationWarning> = validated
         .warnings()
         .iter()

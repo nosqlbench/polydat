@@ -1057,23 +1057,41 @@ fn a_strict_mismatch_fails_on_every_path() {
         assert_eq!(streamed.tuples.len(), count);
     }
 
-    // The same zip written in the language: the traversal fails at
-    // open, and the producer's stream after two tuples.
+    // The same zip written in the language, its lengths known when the
+    // program is built: refused then, as a producer and as a `for`.
+    for (src, head) in [
+        (
+            "input cycle: u64\n\
+             sweep := for (k, c) in (1..5, 5..7)\n",
+            "`for (k, c) in (1..5, 5..7)` at line 2, col 10",
+        ),
+        (
+            "input cycle: u64\n\
+             for (k, c) in (1..5, 5..7) {\n    \
+             s := u64_add(k, c)\n}\n",
+            "`for (k, c) in (1..5, 5..7)` at line 2, col 1",
+        ),
+    ] {
+        let Err(refused) =
+            polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default())
+        else {
+            panic!("a strict zip of known, different lengths is refused at build: {src}");
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "{head}: V7: zip in Strict mode: its children differ in length (`k`: 4, `c`: \
+                 2), and a strict zip pairs them by position to the end of each; \
+                 `zip_truncate` pairs them to the shortest, and `zip_cycle` repeats the shorter"
+            ),
+        );
+    }
+    // A child whose length only the run knows, a wire: the traversal
+    // fails when it opens. (The stream of such a zip fails where the
+    // shorter child ends, as the shapes above show.)
     let src = "input cycle: u64\n\
-               sweep := for (k, c) in (1..5, 5..7)\n";
-    let mut kernel =
-        polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();
-    kernel.put_coordinates(&[0]);
-    let sweep = kernel.pull_ref("sweep").clone();
-    let mut stream = sweep.as_streamer().unwrap().coordinate_stream().unwrap();
-    assert!(stream.advance().unwrap().is_some());
-    assert!(stream.advance().unwrap().is_some());
-    assert_eq!(
-        stream.advance().unwrap_err().to_string(),
-        "zip strict: child lengths differ ([4, 2])"
-    );
-    let src = "input cycle: u64\n\
-               for (k, c) in (1..5, 5..7) {\n    \
+               extern ks: vec_u64 = \"[1, 2, 3, 4]\"\n\
+               for (k, c) in ({ks}, 5..7) {\n    \
                s := u64_add(k, c)\n}\n";
     let mut kernel =
         polydat::dsl::compile_interpreter(src, &polydat::dsl::CompileOptions::default()).unwrap();

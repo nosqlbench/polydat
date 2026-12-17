@@ -1361,18 +1361,50 @@ struct Run {
     trace: Vec<String>,
 }
 
-/// Build `source` on `engine` and read it. The outer error is a
-/// panic's text, the inner one the build's sentence.
-fn run_on(source: &str, engine: Engine) -> Result<Result<Run, String>, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut k = polydat::dsl::compile(
+/// A panic a build or a read of a program raised.
+#[derive(Debug)]
+struct Panicked {
+    /// The panic's text.
+    text: String,
+    /// Whether it is a node's failure, raised by a read of a program
+    /// that built: polydat's attributed failure of the node, with the
+    /// node as written and the values it was called with
+    /// ([`ATTRIBUTED`]), which is how a read reports a node that fails
+    /// (`Kernel::pull`). Any other panic, of the build or of a read, is
+    /// no such failure.
+    node_failure: bool,
+}
+
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// The line polydat's attribution of a node's failure ends with, on
+/// every engine: the values the node was called with.
+const ATTRIBUTED: &str = "\n  ↳ inputs: [";
+
+/// Build `source` on `engine` and read it. The outer error is a panic,
+/// the inner one the build's sentence, or a traversal's that fails when
+/// it opens.
+fn run_on(source: &str, engine: Engine) -> Result<Result<Run, String>, Panicked> {
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        polydat::dsl::compile(
             source,
             &polydat::dsl::CompileOptions::default().engine(engine),
         )
-        .map_err(|e| match e {
-            KernelError::Refused { .. } => format!("declined: {e}"),
-            e => e.to_string(),
-        })?;
+    }))
+    .map_err(|p| Panicked {
+        text: panic_text(&p),
+        node_failure: false,
+    })?;
+    let mut k = match built {
+        Ok(k) => k,
+        Err(e @ KernelError::Refused { .. }) => return Ok(Err(format!("declined: {e}"))),
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut names = k.output_names();
         names.sort();
         let mut trace = Vec::new();
@@ -1387,7 +1419,13 @@ fn run_on(source: &str, engine: Engine) -> Result<Result<Run, String>, String> {
         traversals(k.as_mut(), &mut trace)?;
         Ok(Run { names, trace })
     }))
-    .map_err(|p| panic_text(&p))
+    .map_err(|p| {
+        let text = panic_text(&p);
+        Panicked {
+            node_failure: text.contains(ATTRIBUTED),
+            text,
+        }
+    })
 }
 
 /// Append to the [`STREAM_HEAD`] streams `k` declares the elements of
@@ -1792,24 +1830,48 @@ fn mutate(rng: &mut Rng, src: &str) -> String {
 
 /// A mutant: no stage panics, a mutant that parses round-trips, and
 /// every error is a sentence, which names no internal node unless the
-/// mutant's own text does.
+/// mutant's own text does. A mutant may build and then fail when it
+/// runs, as a program whose values only the run knows can (a strict zip
+/// over a wire whose length differs from its sibling's): a traversal
+/// that fails when it opens, or a node that fails when it is read, with
+/// polydat's attribution of the node ([`Panicked::node_failure`]). That
+/// failure is a sentence too, and every engine reports it with the
+/// oracle's text.
 fn check_mutant(source: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let mut trip = Vec::new();
     if round_trip(source, &mut trip).is_ok() {
         failures.extend(trip.into_iter().map(|f| format!("mutant: {f}")));
     }
+    let sentence = |e: &str| {
+        if source.contains("__") {
+            cryptic(e).then(|| "is cryptic".to_string())
+        } else {
+            malformed(e)
+        }
+    };
     match run_on(source, ORACLE) {
+        Err(p) if p.node_failure => {
+            if let Some(why) = sentence(&p.text) {
+                failures.push(format!(
+                    "mutant: the run's failure {why}: {p}\n  source:\n{source}"
+                ));
+            }
+            for engine in engines().into_iter().skip(1) {
+                match run_on(source, engine) {
+                    Err(q) if q.node_failure && q.text == p.text => {}
+                    other => failures.push(format!(
+                        "mutant: {engine} does not fail as the oracle does when it runs:\n  \
+                         oracle: {p}\n  {engine}: {other:?}\n  source:\n{source}"
+                    )),
+                }
+            }
+        }
         Err(p) => failures.push(format!(
             "mutant: the oracle panicked: {p}\n  source:\n{source}"
         )),
         Ok(Err(e)) => {
-            let bad = if source.contains("__") {
-                cryptic(&e).then(|| "is cryptic".to_string())
-            } else {
-                malformed(&e)
-            };
-            if let Some(why) = bad {
+            if let Some(why) = sentence(&e) {
                 failures.push(format!("mutant: the error {why}: {e}\n  source:\n{source}"));
             }
         }

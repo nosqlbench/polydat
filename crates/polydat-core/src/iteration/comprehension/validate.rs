@@ -352,10 +352,9 @@ fn write_unresolved(f: &mut std::fmt::Formatter<'_>, reads: &[NameRead]) -> std:
         let Some(near) = &r.nearest else { continue };
         // A record's member is held under `r__m` and written `r.m`; a
         // name the compiler made (`__…`) is no name to suggest.
-        if near.starts_with("__") || near.contains("__anon_") {
+        let Some(near) = crate::kernel::wire_as_written(near) else {
             continue;
-        }
-        let near = near.replace("__", ".");
+        };
         let written = match r.site {
             ReadSite::Predicate { .. } => format!("`{{{near}}}`"),
             ReadSite::Source { .. } => format!("`{near}`"),
@@ -926,6 +925,66 @@ fn visit_zip(
     // count is unknown until then, which an enclosing non-`Lex` order
     // still refuses (V6, `visit_order`).
     Ok(())
+}
+
+/// The first `Strict` zip of `c` whose children's lengths are all known
+/// and differ, as the V7 refusal a program's build gives it
+/// (comprehension_forms.md §3.3, §5 V7): each child named by the names
+/// it binds, with its length. A child's length is known when its
+/// cardinality is `Bounded`: a literal list, a range over constants, a
+/// source the build evaluated (`flatten_static_sources`), and the
+/// combinations of those that keep a count. A child of unknown or
+/// at-most count (a source over a wire, a filter) leaves the zip to the
+/// traversal, which counts it when it opens. `None` when there is no
+/// such zip.
+///
+/// Validation does not call this: a comprehension built in Rust is
+/// held to the runtime's `ZipLengthMismatch` where it is evaluated. The
+/// DSL calls it on every comprehension a program writes (`for`
+/// statements, producers, folds, tile `@for`), after the sources the
+/// build evaluates are evaluated, so a mismatch the build can see is
+/// refused when the program is built.
+pub fn strict_zip_mismatch(c: &Comprehension) -> Option<ValidationError> {
+    if let Comprehension::Zip {
+        children,
+        mode: ZipMode::Strict,
+    } = c
+    {
+        let lengths: Option<Vec<u64>> = children
+            .iter()
+            .map(|child| match child.metadata().cardinality {
+                crate::iteration::comprehension::CardinalityClass::Bounded(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        if let Some(lengths) = lengths
+            && lengths.windows(2).any(|w| w[0] != w[1])
+        {
+            let each: Vec<String> = children
+                .iter()
+                .zip(&lengths)
+                .map(|(child, n)| {
+                    let names = child.coordinate_names();
+                    let named = if names.len() == 1 {
+                        format!("`{}`", names[0])
+                    } else {
+                        format!("`({})`", names.join(", "))
+                    };
+                    format!("{named}: {n}")
+                })
+                .collect();
+            return Some(ValidationError::V7ZipCardinality {
+                mode: ZipMode::Strict,
+                reason: format!(
+                    "its children differ in length ({}), and a strict zip pairs them by \
+                     position to the end of each; `zip_truncate` pairs them to the shortest, \
+                     and `zip_cycle` repeats the shorter",
+                    each.join(", ")
+                ),
+            });
+        }
+    }
+    c.children().find_map(strict_zip_mismatch)
 }
 
 fn visit_union(

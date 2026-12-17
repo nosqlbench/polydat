@@ -858,6 +858,16 @@ child's K-th value. Strict mode errors on length mismatch;
 `Truncate` truncates to the shortest; `Cycle` cycles shorter to
 longest.
 
+A program's Strict zip whose children's lengths are all known when
+the program is built, and differ, is refused then (V7, §5), in every
+form that writes a comprehension (a `for` statement, a producer, a
+`fold`, a tile's `@for`): a child's length is known when its
+cardinality is `Bounded`, as a literal list's, a range's over
+constants and a source's the build evaluates (§10.7.0) are, and the
+refusal names each child by the names it binds, with its length. What
+the build can know, it refuses at build; a zip with a child whose
+length only the run knows is checked when it runs, as below.
+
 The Strict error is `RuntimeError::ZipLengthMismatch`, naming each
 child's length, on every path. A traversal reports it when it opens.
 A streaming surface yields tuples while every child has a value and
@@ -924,16 +934,18 @@ for (t, x, c) in zip_cycle({ticks}, 1..1000, ["a", "b", "c"]) {
 }
 ```
 
-The zips refused when they compile, and a Strict mismatch found where
-the shorter child ends (here by a fold evaluated when the program is
-built, §9.5.5, and by a traversal when it opens over a wire whose count
-the build does not know):
+The zips refused when they compile, a Strict mismatch the build can
+count among them, and a Strict mismatch found where the shorter child
+ends (by a traversal when it opens over a wire whose count the build
+does not know, and by a fold over one when it is read):
 
 ```text
 for (x, x) in (1..3, 1..3) { … }                    # V1: `zip` binds the name `x` more than once
 for (x, y) in (0.0..1.0, 1..3) { … }                # V7: zip in Strict mode: zip children must all be discrete; a continuous source was found
-s := fold(for (x, y) in (1..4, 1..5), add3, 0)      # a value this program computes at build could not be computed: fold at line …: the source failed: zip strict: child lengths differ ([3, 4])
+s := fold(for (x, y) in (1..4, 1..5), add3, 0)      # V7: zip in Strict mode: its children differ in length (`x`: 3, `y`: 4), and a strict zip pairs them by position to the end of each; `zip_truncate` pairs them to the shortest, and `zip_cycle` repeats the shorter
 for (t, x) in ({ticks}, 1..10) { … }                # builds; the traversal fails when it opens: zip strict: child lengths differ ([4, 9])
+l := [cycle, 2, 3]
+w := sum_of(for (a, b) in (l, [4, 5]), map: f)      # builds; reading `w` fails: fold at …: the source failed: zip strict: child lengths differ ([3, 2])
 ```
 
 Zips over wires, the members of a record among them, and a list
@@ -1627,9 +1639,12 @@ at the outermost dispense that has no enclosing sampling order.
 mode requires all children's cardinalities equal. A mismatch is a
 runtime error, found where the shorter child ends: the zip delivers
 the tuples before that point and then fails with `zip strict: child
-lengths differ`, on every surface. It is not checked when the
-comprehension is validated, whether or not the lengths are known
-then. Additionally,
+lengths differ`, on every surface. Validation does not check it, so
+a comprehension built in Rust meets it where it is evaluated; a
+program's build does, after the sources it evaluates are evaluated,
+and refuses a Strict zip whose children's lengths are all known and
+differ, `` V7: zip in Strict mode: its children differ in length (`x`:
+3, `y`: 4), … `` (§3.3). Additionally,
 **all children of a `zip` (under any mode) must be discrete**
 (`Bounded`, `BoundedAtMost`, or `Unbounded`). Continuous or
 mixed-class children are rejected at parse time. *Reason:*

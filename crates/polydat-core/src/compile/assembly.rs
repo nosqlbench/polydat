@@ -77,19 +77,46 @@ struct PendingNode {
 /// way (`__port_x`, the passthrough a binding or an input is read
 /// through) is no function the program wrote either: a node of it is
 /// its name alone, `'ls_u'`, an input's passthrough the input, `'e'`, and
-/// one of a name the compiler made `a value the compiler placed`.
+/// one of a name the compiler made `a value the compiler placed`. A
+/// name is shown as the program wrote it
+/// ([`wire_as_written`](crate::kernel::wire_as_written)): a record
+/// member's wire `p__min` is `'p.min'`.
 fn sink_shown(labels: &HashMap<String, String>, name: &str, func: &str) -> String {
     let written = crate::kernel::is_written_name;
     // An input's passthrough, `__port_x` of function `__port_x`, is the
     // input `x`.
-    let input = func.strip_prefix("__port_").filter(|_| name == func);
-    match labels.get(name) {
-        Some(label) => label.clone(),
-        None if input.is_some_and(written) => format!("'{}'", input.unwrap_or_default()),
-        None if !written(name) && !written(func) => "a value the compiler placed".to_string(),
-        None if !written(name) => format!("a `{func}` the compiler placed"),
-        None if !written(func) => format!("'{name}'"),
-        None => format!("'{name}' ({func})"),
+    let input = func
+        .strip_prefix("__port_")
+        .filter(|_| name == func)
+        .and_then(crate::kernel::wire_as_written);
+    if let Some(label) = labels.get(name) {
+        return label.clone();
+    }
+    if let Some(input) = input {
+        return format!("'{input}'");
+    }
+    match (crate::kernel::wire_as_written(name), written(func)) {
+        (None, false) => "a value the compiler placed".to_string(),
+        (None, true) => format!("a `{func}` the compiler placed"),
+        (Some(shown), false) => format!("'{shown}'"),
+        (Some(shown), true) => format!("'{shown}' ({func})"),
+    }
+}
+
+/// The wire `wire` feeds a port from, as a refusal names it: an input
+/// as the program wrote it, `'p.min'` for a member's, and a node as
+/// [`sink_shown`] names it.
+fn wire_shown(
+    labels: &HashMap<String, String>,
+    wire: &WireRef,
+    function_of: impl Fn(&str) -> String,
+) -> String {
+    match wire {
+        WireRef::Input(n) => match crate::kernel::wire_as_written(n) {
+            Some(shown) => format!("'{shown}'"),
+            None => "a value the compiler placed".to_string(),
+        },
+        WireRef::Node(n, _) => sink_shown(labels, n, &function_of(n)),
     }
 }
 
@@ -1701,11 +1728,7 @@ impl PolydatAssembler {
             }) {
                 // A member of a record cell or const is held under
                 // `r__m`, and the program writes it `r.m`.
-                let shown = if name.starts_with("__") {
-                    name.clone()
-                } else {
-                    name.replace("__", ".")
-                };
+                let shown = crate::kernel::wire_as_written(&name).unwrap_or_else(|| name.clone());
                 let what = if register {
                     format!("the starting value of shared '{shown}'")
                 } else {
@@ -3185,13 +3208,9 @@ impl PolydatAssembler {
                         node_wiring.push(WireSource::NodeOutput(adapter_idx, 0));
                     }
                 } else {
-                    let from_name = match wire_ref {
-                        WireRef::Input(n) => format!("'{n}'"),
-                        WireRef::Node(n, _) => {
-                            let source = &all_nodes[all_name_to_idx[n]];
-                            sink_shown(&self.call_labels, n, &source.node.meta().name)
-                        }
-                    };
+                    let from_name = wire_shown(&self.call_labels, wire_ref, |n| {
+                        all_nodes[all_name_to_idx[n]].node.meta().name.clone()
+                    });
                     let sink = &all_nodes[node_idx];
                     return Err(AssemblyError::TypeMismatch {
                         from_node: from_name,

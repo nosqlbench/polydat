@@ -335,6 +335,31 @@ fn a_record_stream_clause_whose_element_is_no_name_is_refused_as_written() {
     assert!(!err.contains("__"), "{err}");
 }
 
+/// A fold over a stream of records whose map, written as an expression,
+/// reads a member of a record element's member that has none is refused
+/// naming the expression as the program wrote it, `r.a.m`, on every
+/// engine, never the element's member column the clause read it as
+/// (`r__a.m`): what the statement superfuzzer's covering tier found in
+/// a mutant.
+#[test]
+fn a_short_form_over_a_record_element_is_refused_as_written() {
+    let src = "input cycle: u64\ntype StSample := {a: f64, b: u64}\n\
+               extern st_rec: stream(StSample, keep: 16)\n\
+               st_rs := fold(for r in st_rec, welford_step, welford_init(), map: r.a.m, \
+               split: r.b != prev.b, keep: 4)\n";
+    let want = "line 4, col 10: `fold`: its function `r.a.m`: `r.a.m` at line 4, col 67: `r.a` \
+                is a f64, not a record, so it has no member `m` (comprehension_forms.md §9.5.5)";
+    for engine in engines() {
+        match polydat::dsl::compile::compile(
+            src,
+            &polydat::dsl::compile::CompileOptions::default().engine(engine),
+        ) {
+            Ok(_) => panic!("{engine}: built: {src}"),
+            Err(e) => assert_eq!(e.to_string(), want, "{engine}"),
+        }
+    }
+}
+
 /// A fold whose map, written as an expression, answers a type its step
 /// does not take is refused naming the expression the program wrote,
 /// `i * 3`, never the function the compiler defined for it

@@ -709,6 +709,26 @@ span(lo: f64, hi: f64) -> (lo: f64, hi: f64) := {
     }
 }
 
+/// A type mismatch whose wire is a record's member shows the wire as the
+/// program wrote it, `p_pr.min`, on every engine, never the name the
+/// member is held under (`p_pr__min`): what the statement superfuzzer's
+/// covering tier found in a mutant that made `vec_sum` a `sum`.
+#[test]
+fn a_type_mismatch_shows_a_member_wire_as_written() {
+    let src = "input cycle: u64\nextern p_xs: vec_f64 = \"[1.0, 1.1, 0.9, 1.0]\"\n\
+               p_pr := stability_profile(p_xs, [2, 4], buckets: 2, reducer: vec_max_f64, \
+               min_samples: 2)\np_lo := vec_>sum(p_pr.min) + 1.0\n";
+    let want = "type mismatch: cannot connect vec_f64 output to u64 input\n\n  'p_pr.min' \
+                (identity)  ──(vec_f64)──▶  input 0 of `sum(p_pr.min)` at line 4, col 14, which \
+                expects u64\n\n";
+    for engine in engines() {
+        match compile(src, &CompileOptions::default().engine(engine)) {
+            Ok(_) => panic!("{engine}: built\n{src}"),
+            Err(e) => assert_eq!(e.to_string(), want, "{engine}"),
+        }
+    }
+}
+
 /// A member read of a call of an unknown function is refused as the
 /// unknown function, with the name it may be meant for, however deep
 /// the read. Before the fix it was refused as a member of a u64

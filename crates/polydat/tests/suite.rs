@@ -251,6 +251,8 @@ mod stream_examples;
 mod stream_functions;
 #[path = "streams.rs"]
 mod streams;
+#[path = "strict_zip_lengths.rs"]
+mod strict_zip_lengths;
 #[path = "string_lists.rs"]
 mod string_lists;
 #[path = "string_literal_braces.rs"]

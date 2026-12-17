@@ -219,6 +219,40 @@ pub(crate) fn is_written_name(name: &str) -> bool {
     !name.starts_with("__") && !name.contains("__anon_")
 }
 
+/// The wire or node `name` as a refusal, a type mismatch's wiring or a
+/// failure shows it: as the program wrote it, a record member's wire
+/// `p__level` as `p.level` (a nested member's `p__a__b` as `p.a.b`),
+/// and `None` for a name the compiler made ([`is_written_name`]), which
+/// is no name to show. Every place that names a wire in a sentence to
+/// the program's author goes through this, so none shows the compiler's
+/// spelling of a member.
+pub(crate) fn wire_as_written(name: &str) -> Option<String> {
+    is_written_name(name).then(|| name.replace("__", "."))
+}
+
+/// `text`, a sentence or an expression as the compiler printed it, with
+/// each name in it that is a record member's wire shown as written
+/// ([`wire_as_written`]): `r__a.m` reads `r.a.m`. A name the compiler
+/// made is left as it is, and so is every other character.
+pub(crate) fn names_as_written(text: &str) -> String {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_name) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find(|c: char| !is_name(c)).unwrap_or(after.len());
+        let name = &after[..end];
+        match wire_as_written(name) {
+            Some(shown) => out.push_str(&shown),
+            None => out.push_str(name),
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The text of a caught panic: its `String` or `&str` payload.
 pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<String>() {

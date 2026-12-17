@@ -1431,6 +1431,16 @@ impl Compiler {
         Ok(Some(super::functions::apply_function(&fun, &values, span)))
     }
 
+    /// `expr` as a refusal shows it: printed, with the names the
+    /// inlining of a module body gives ([`Compiler::as_written`]) and
+    /// the wires of a record's members
+    /// ([`names_as_written`](crate::kernel::names_as_written)) as the
+    /// program wrote them: `r.a.m` for the read `r__a.m` of a record
+    /// element's member.
+    pub(super) fn expr_as_written(&self, expr: &Expr) -> String {
+        crate::kernel::names_as_written(&self.as_written(&super::pprint::pp_expr(expr)))
+    }
+
     /// `text` with each call of a function a short form defined
     /// ([`Compiler::short_form`]), `__fold_fn_0(i: i)`, shown as the
     /// expression the argument wrote, `i * 3`: a refusal of a fold's body
@@ -1528,11 +1538,12 @@ impl Compiler {
                 Some(ty) => extras.push((r.clone(), ty)),
                 None => {
                     return Err(refuse(format!(
-                        "its function `{}` reads `{r}`, which is neither one of the tuple's \
+                        "its function `{}` reads `{}`, which is neither one of the tuple's \
                          elements ({}) nor a wire of this scope; a function written as an \
                          expression reads the elements by name (carried_folds.md §3.8)",
-                        super::pprint::pp_expr(expr),
-                        names.join(", ")
+                        self.expr_as_written(expr),
+                        crate::kernel::names_as_written(r),
+                        crate::kernel::names_as_written(&names.join(", "))
                     )));
                 }
             }
@@ -1588,6 +1599,10 @@ impl Compiler {
             params.push(format!("{name}: {}", ty.to_keyword()));
         }
         let text = super::pprint::pp_expr(expr);
+        // The expression as the program wrote it, for a refusal: a
+        // record element's member `r.a`, which the clause reads as the
+        // element `r__a`, as `r.a`.
+        let shown = self.expr_as_written(expr);
         let result = match acc {
             Some(acc) => acc.text(),
             // A map that answers a record, `map: welford_of(x)`: the
@@ -1608,7 +1623,7 @@ impl Compiler {
                 probe.push_str(&prelude);
                 probe.push_str(&format!("__probe := {text}\n"));
                 self.probe_source_type(&probe, span)
-                    .map_err(|e| refuse(format!("its function `{text}`: {e}")))?
+                    .map_err(|e| refuse(format!("its function `{shown}`: {e}")))?
                     .to_keyword()
                     .to_string()
             }
@@ -1623,10 +1638,10 @@ impl Compiler {
         ));
         let file = super::lexer::lex(&src)
             .and_then(super::parser::parse)
-            .map_err(|e| refuse(format!("its function `{text}`: {e}")))?;
+            .map_err(|e| refuse(format!("its function `{shown}`: {e}")))?;
         self.register_local_modules(&file)
-            .map_err(|e| refuse(format!("its function `{text}`: {e}")))?;
-        self.short_forms.push((fname.clone(), text.clone()));
+            .map_err(|e| refuse(format!("its function `{shown}`: {e}")))?;
+        self.short_forms.push((fname.clone(), shown));
         if extras.is_empty() {
             return Ok(Some(Expr::Ident(fname, span)));
         }
