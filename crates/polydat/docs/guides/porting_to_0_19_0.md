@@ -348,7 +348,17 @@ the issue's spelling stays apart.
   slice costs about 11,400, 10,600, 9,200 and 9,100 instructions per
   cycle on the interpreter, the closure tier, native and pure native,
   and the variant's zip of a slice and a five-element literal about
-  18,100, 18,200, 15,900 and 15,800, most of it the opening.
+  18,100, 18,200, 15,900 and 15,800, most of it the opening. A source
+  that is an expression (`vals[1..4]`, `vec_tail(vals, n)`) is read from
+  its text on every evaluation, through the forms a source may take,
+  before its expression's kernel is written and pulled: a fold over
+  `vals[1..4]` costs about 26,100, 24,000, 23,700 and 23,700
+  instructions per cycle, against about 14,700, 10,000, 9,300 and 9,300
+  over `vals`. The fold keeps the kernel across its evaluations; an
+  operand that is a `u64`, an `f64` or a string is written into the
+  expression's program as a literal, so an expression over a value that
+  moves every cycle (`vec_tail(vals, 3 + cycle % 2)` reads `cycle`) is
+  compiled once per value it sees, about 775,000 instructions per cycle.
 - **`clamp` takes its bounds as constants.** A bound computed per cycle
   is `min(max(x, lo), hi)`, over wires; `clamp(x, 6, vec_len(rates))` is
   refused because `max` reads an extern.

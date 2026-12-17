@@ -1303,6 +1303,10 @@ enum BoundLocal {
         kernel: Box<PolydatKernel>,
         externs: Vec<(usize, usize)>,
     },
+    /// The kernel is taken out by an evaluation, which puts it back in
+    /// this entry when it ends whole; one that panics leaves this, and
+    /// the next evaluation builds a kernel again.
+    Taken,
 }
 
 /// The kernels an evaluator of bound expressions keeps between
@@ -1405,15 +1409,18 @@ pub fn eval_bound_expr_for(
     // evaluates, so a panic drops it rather than keeping a kernel in an
     // unknown state, another thread evaluating the same expression
     // builds its own, and a node that evaluates another expression
-    // finds the table free.
+    // finds the table free. It is taken out of its entry, which stays,
+    // so putting it back neither inserts nor rehashes.
     let local = kernels
         .table
         .lock()
         .ok()
-        .and_then(|mut table| match table.get(&key) {
+        .and_then(|mut table| match table.get_mut(&key) {
             Some(BoundLocal::Folded(value)) => Some(Ok(value.clone())),
-            Some(BoundLocal::Kernel { .. }) => table.remove(&key).map(Err),
-            None => None,
+            Some(entry @ BoundLocal::Kernel { .. }) => {
+                Some(Err(std::mem::replace(entry, BoundLocal::Taken)))
+            }
+            Some(BoundLocal::Taken) | None => None,
         });
     let local = match local {
         Some(Ok(value)) => return Ok(value),
@@ -1424,7 +1431,9 @@ pub fn eval_bound_expr_for(
         || -> Result<(Value, BoundLocal), EmbeddingError> {
             let (mut kernel, externs) = match local {
                 Some(BoundLocal::Kernel { kernel, externs }) => (kernel, externs),
-                Some(BoundLocal::Folded(_)) => unreachable!("a folded value is returned above"),
+                Some(BoundLocal::Folded(_) | BoundLocal::Taken) => {
+                    unreachable!("a folded value is returned above, and no taken entry is taken")
+                }
                 None => match bound_entry(&key, bound, ledger)? {
                     BoundEntry::Folded(value) => {
                         return Ok((value.clone(), BoundLocal::Folded(value)));
@@ -1461,10 +1470,15 @@ pub fn eval_bound_expr_for(
     match result {
         Ok(Ok((value, local))) => {
             if let Ok(mut table) = kernels.table.lock() {
-                if table.len() >= CONST_EXPR_CACHE_CAP {
-                    table.clear();
+                match table.get_mut(&key) {
+                    Some(entry) => *entry = local,
+                    None => {
+                        if table.len() >= CONST_EXPR_CACHE_CAP {
+                            table.clear();
+                        }
+                        table.insert(key, local);
+                    }
                 }
-                table.insert(key, local);
             }
             Ok(value)
         }

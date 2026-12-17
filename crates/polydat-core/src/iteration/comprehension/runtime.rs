@@ -311,6 +311,59 @@ pub fn evaluate_indexed(
     evaluate_indexed_tree(comp.tree(), scope)
 }
 
+/// [`evaluate_indexed`], each leaf clause's source expressions evaluated
+/// in the kernels `kept` holds for it, which the caller keeps across
+/// evaluations of `comp` ([`SourceKernels`]): a source over an
+/// expression (`vals[1..4]`, `vec_tail(xs, n)`) then writes its operands
+/// into a kernel built by an earlier evaluation and pulls, where
+/// [`evaluate_indexed`] builds that kernel again on every evaluation.
+/// The tuples are the same. `kept` made for another tree than `comp`'s
+/// (another count of leaves) is not used.
+pub(crate) fn evaluate_indexed_kept(
+    comp: &Validated,
+    scope: &dyn Lookup,
+    kept: &SourceKernels,
+) -> Result<IndexedTuples, RuntimeError> {
+    let comp = comp.tree();
+    let mut state = EvalState::new_kept(comp, scope, &kept.leaves);
+    let (node, _) = state.index_node(comp, &[])?;
+    Ok(IndexedTuples { node })
+}
+
+/// The kernels a comprehension's sources evaluate their expressions in,
+/// one [`BoundKernels`](crate::dsl::compile::BoundKernels) per leaf
+/// clause in tree order, kept by an owner that evaluates the
+/// comprehension again and again, a fold's program
+/// ([`evaluate_indexed_kept`]). Each evaluation takes a kernel out while
+/// it evaluates, so two threads evaluating through one set each use a
+/// kernel of their own. A clone holds no kernel of the original's.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SourceKernels {
+    leaves: Vec<crate::dsl::compile::BoundKernels>,
+}
+
+impl SourceKernels {
+    /// No kernel yet, one set for each leaf clause of `comp`.
+    pub(crate) fn of(comp: &Validated) -> Self {
+        fn count(node: &Comprehension) -> usize {
+            match node {
+                Comprehension::Clause { .. } => 1,
+                Comprehension::Cartesian { children }
+                | Comprehension::Zip { children, .. }
+                | Comprehension::Union { children } => children.iter().map(count).sum(),
+                Comprehension::Filter { child, .. } | Comprehension::Order { child, .. } => {
+                    count(child)
+                }
+            }
+        }
+        SourceKernels {
+            leaves: (0..count(comp.tree()))
+                .map(|_| crate::dsl::compile::BoundKernels::new())
+                .collect(),
+        }
+    }
+}
+
 /// [`evaluate_indexed`] over a tree whose validation the caller
 /// answers for: the IR interpreter's `ORDER_MATERIALIZE` evaluates the
 /// order its op holds, a subtree of the validated tree its program was
@@ -985,6 +1038,24 @@ pub struct EvaluatedIteration {
     pub clauses: Vec<ClauseYield>,
 }
 
+/// The kernels each leaf clause of an evaluation evaluates its source's
+/// expressions in, by the leaf's position in tree order: the
+/// evaluation's own, or ones its caller keeps ([`SourceKernels`]).
+enum LeafKernels<'a> {
+    Own(Vec<crate::dsl::compile::BoundKernels>),
+    Kept(&'a [crate::dsl::compile::BoundKernels]),
+}
+
+impl LeafKernels<'_> {
+    /// The kernels of the leaf at `index`.
+    fn leaf(&self, index: usize) -> &crate::dsl::compile::BoundKernels {
+        match self {
+            LeafKernels::Own(kernels) => &kernels[index],
+            LeafKernels::Kept(kernels) => &kernels[index],
+        }
+    }
+}
+
 struct EvalState<'a> {
     /// Where names resolve: the body's kernel with the parent's cascaded
     /// wires bound; a tuple's own bindings are layered in front per use.
@@ -999,8 +1070,10 @@ struct EvalState<'a> {
     /// Per leaf clause, parallel to `yields`, the kernels its source's
     /// expressions are evaluated in, kept across its evaluations (once
     /// per tuple of the axes before it), so each evaluation writes its
-    /// operands and pulls, and builds nothing.
-    kernels: Vec<crate::dsl::compile::BoundKernels>,
+    /// operands and pulls, and builds nothing; or, where the caller
+    /// keeps them across evaluations of the whole comprehension
+    /// ([`evaluate_indexed_kept`]), the caller's.
+    kernels: LeafKernels<'a>,
     /// Leaf identity → index into `yields`. Keyed by the address of the
     /// clause's own `Source` inside the borrowed tree, which is what
     /// distinguishes two clauses that share a name across the branches
@@ -1020,11 +1093,37 @@ impl<'a> EvalState<'a> {
             scope,
             yields: Vec::new(),
             none_reads: Vec::new(),
-            kernels: Vec::new(),
+            kernels: LeafKernels::Own(Vec::new()),
             by_leaf: std::collections::HashMap::new(),
             mult: 1,
         };
         state.enumerate_leaves(comp);
+        state
+    }
+
+    /// [`Self::new`], each leaf's kernels `kept`'s, in tree order, when
+    /// `kept` holds one set per leaf, and the state's own otherwise.
+    fn new_kept(
+        comp: &Comprehension,
+        scope: &'a dyn Lookup,
+        kept: &'a [crate::dsl::compile::BoundKernels],
+    ) -> Self {
+        let mut state = EvalState {
+            scope,
+            yields: Vec::new(),
+            none_reads: Vec::new(),
+            kernels: LeafKernels::Kept(kept),
+            by_leaf: std::collections::HashMap::new(),
+            mult: 1,
+        };
+        state.enumerate_leaves(comp);
+        if kept.len() != state.yields.len() {
+            state.kernels = LeafKernels::Own(
+                (0..state.yields.len())
+                    .map(|_| crate::dsl::compile::BoundKernels::new())
+                    .collect(),
+            );
+        }
         state
     }
 
@@ -1054,7 +1153,9 @@ impl<'a> EvalState<'a> {
                     values: 0,
                 });
                 self.none_reads.push(Vec::new());
-                self.kernels.push(crate::dsl::compile::BoundKernels::new());
+                if let LeafKernels::Own(kernels) = &mut self.kernels {
+                    kernels.push(crate::dsl::compile::BoundKernels::new());
+                }
             }
             Comprehension::Cartesian { children }
             | Comprehension::Zip { children, .. }
@@ -1173,7 +1274,7 @@ impl EvalState<'_> {
         };
         let fresh;
         let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
-            Some(&i) => &self.kernels[i],
+            Some(&i) => self.kernels.leaf(i),
             None => {
                 fresh = crate::dsl::compile::BoundKernels::new();
                 &fresh
@@ -1772,23 +1873,35 @@ impl EvalState<'_> {
 
     /// The integer range a generator source's text is, read in this
     /// walk's scope with `prefix` in front, held by its bounds; `None`
-    /// for any other source, and for one that does not evaluate.
+    /// for any other source, and for one that does not evaluate. The
+    /// bounds' expressions are evaluated in the kernels of `source`, the
+    /// clause whose text `expr` is, as its own evaluation is.
     fn generator_range(
         &self,
+        source: &Source,
         expr: &str,
         prefix: &[(String, Value)],
     ) -> Option<crate::iteration::comprehension::eval::IntRangeBounds> {
-        if !expr.contains("..") {
+        // A byte scan for the `..` a range writes, rather than
+        // `str::contains`, whose generic search each codegen unit
+        // compiles its own copy of: the copy this unit got once called
+        // `memcmp` three times for a four-byte name, on every
+        // evaluation of every clause.
+        if !expr.as_bytes().windows(2).any(|pair| pair == b"..") {
             return None;
         }
         let scope = crate::kernel::interp::Layered::new(prefix, self.scope);
-        crate::iteration::comprehension::eval::evaluate_spec_int_range(
-            expr,
-            &scope,
-            &crate::dsl::compile::BoundKernels::new(),
-        )
-        .ok()
-        .flatten()
+        let fresh;
+        let kernels = match self.by_leaf.get(&(std::ptr::from_ref(source) as usize)) {
+            Some(&i) => self.kernels.leaf(i),
+            None => {
+                fresh = crate::dsl::compile::BoundKernels::new();
+                &fresh
+            }
+        };
+        crate::iteration::comprehension::eval::evaluate_spec_int_range(expr, &scope, kernels)
+            .ok()
+            .flatten()
     }
 
     fn index_clause(
@@ -1815,7 +1928,7 @@ impl EvalState<'_> {
             // source, and one that does not evaluate, is listed, which
             // reports what it reports.
             Source::Generator { expr, .. }
-                if let Some(range) = self.generator_range(expr, prefix) =>
+                if let Some(range) = self.generator_range(source, expr, prefix) =>
             {
                 self.record_yield(source, range.count as usize, Vec::new());
                 ClauseValues::Range {

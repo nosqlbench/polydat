@@ -12,7 +12,10 @@
 //! ([`BodySource`](crate::dsl::traversal::BodySource)).
 //!
 //! An evaluation evaluates the comprehension in a scope of the values
-//! it reads ([`evaluate_indexed`]), which keeps each source by its
+//! it reads
+//! ([`evaluate_indexed`](crate::iteration::comprehension::evaluate_indexed),
+//! each source's expressions in kernels the fold keeps across its
+//! evaluations), which keeps each source by its
 //! bounds and computes a tuple from its position, then runs the body
 //! once per position in the comprehension's order over one body kernel
 //! the evaluating state keeps ([`BodyKernels`]): it puts the tuple's
@@ -61,7 +64,9 @@ use crate::ast::{
 };
 use crate::derive_support::DeclaredValue;
 use crate::iteration::comprehension::Validated;
-use crate::iteration::comprehension::runtime::{IndexedTuples, evaluate_indexed};
+use crate::iteration::comprehension::runtime::{
+    IndexedTuples, SourceKernels, evaluate_indexed_kept,
+};
 use crate::kernel::interp::Lookup;
 use crate::kernel::{KernelProgram, SEAL};
 use crate::library::tile_render::BodyKernels;
@@ -79,6 +84,11 @@ pub struct FoldProgram {
     pub(crate) label: String,
     /// The comprehension whose tuples are folded.
     pub(crate) comprehension: Validated,
+    /// The kernels the comprehension's sources evaluate their
+    /// expressions in, kept across the fold's evaluations, so a source
+    /// over an expression (`vals[1..4]`) builds its kernel once rather
+    /// than on every evaluation ([`evaluate_indexed_kept`]).
+    pub(crate) sources: SourceKernels,
     /// The body inputs that take the tuple's elements, in tuple order.
     pub(crate) elements: Vec<String>,
     /// The elements' types, in tuple order.
@@ -361,7 +371,7 @@ impl FoldProgram {
             values: &inputs[acc_len..reads_end],
             ledger: &self.body.ledger,
         };
-        let tuples = evaluate_indexed(&self.comprehension, &scope)
+        let tuples = evaluate_indexed_kept(&self.comprehension, &scope, &self.sources)
             .unwrap_or_else(|e| panic!("{}: the source failed: {e}", self.label));
         for (slot, init) in out.iter_mut().zip(&inputs[..acc_len]) {
             *slot = init.clone();
@@ -383,7 +393,7 @@ impl FoldProgram {
             values: reads,
             ledger: &self.body.ledger,
         };
-        evaluate_indexed(&self.comprehension, &scope)
+        evaluate_indexed_kept(&self.comprehension, &scope, &self.sources)
             .unwrap_or_else(|e| panic!("{}: the source failed: {e}", self.label))
     }
 

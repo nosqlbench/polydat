@@ -1115,6 +1115,7 @@ impl Compiler {
             .is_none_or(|p| crate::library::fold::FoldProgram::init_reads_tuple(&p, &written));
         let program = std::sync::Arc::new(crate::library::fold::FoldProgram {
             label,
+            sources: crate::iteration::comprehension::runtime::SourceKernels::of(&comprehension),
             comprehension,
             elements: names.clone(),
             element_types: elements.iter().map(|(_, t)| *t).collect(),

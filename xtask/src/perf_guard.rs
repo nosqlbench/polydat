@@ -9,7 +9,8 @@
 //! a toolchain or a change undid one: every engine would still agree,
 //! just more slowly. The guard measures what that would move, the
 //! user-space instructions per cycle of `polydat perf`'s built-in suite
-//! (the engine ladder and the conversions, on every engine), and fails
+//! (the engine ladder, the conversions and the folds over list sources,
+//! on every engine), and fails
 //! when one rises above the baseline recorded in [`BASELINE`] by more
 //! than [`TOLERANCE_PERCENT`].
 //!
@@ -56,12 +57,15 @@ pub const TOLERANCE_PERCENT: f64 = 0.15;
 
 /// The `polydat perf` arguments the guard measures with: the built-in
 /// suite, one short round (a count needs no more), the default
-/// provenance and cones.
+/// provenance and cones. The warmup is long enough for the folds'
+/// interpreter rung to settle: after 50 ms it measured one of two
+/// counts 1.5% apart from run to run, after 400 ms the same count to
+/// within 0.03%.
 const PERF_ARGS: &[&str] = &[
     "perf",
     "--round-json",
     "--warmup-ms",
-    "50",
+    "400",
     "--measure-ms",
     "100",
 ];

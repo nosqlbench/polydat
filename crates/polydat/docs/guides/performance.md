@@ -331,7 +331,9 @@ time says whether it takes longer.
 Several per-cycle costs rest on how the toolchain inlines a few
 functions, and no test fails if a change or a new toolchain undoes one:
 every engine still agrees, more slowly. `cargo xtask perf-guard` builds
-the release binary, runs one round of the built-in suite, and fails when
+the release binary, runs one round of the built-in suite (the engine
+ladder, a graph of conversions, and a graph of folds over a list wire
+and a slice of it, each on all four engines), and fails when
 a rung's instructions per cycle rise more than 0.15% above this host's
 baseline in `xtask/perf_guard_baseline.json`, naming each rung that rose.
 The counts repeat exactly, so the tolerance only absorbs an instruction
